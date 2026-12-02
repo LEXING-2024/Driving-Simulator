@@ -5,7 +5,8 @@
 ## 快速开始
 
 ```bash
-cd F:\Driving_Simulator
+git clone https://github.com/LEXING-2024/Driving-Simulator.git
+cd Driving-Simulator
 npm install
 npm run dev
 ```
@@ -35,13 +36,13 @@ src/
   sim/          交通规则
   core/         数学、输入、音频
 data/
-  raw/          OSM / DEM 原始输入（不打包）
+  raw/          OSM / DEM 原始输入（不入库、不打包）
   queries/      Overpass 查询快照（不打包）
-public/data/    运行时 6 个数据文件（构建复制）
+public/data/    运行时数据（构建复制；bake 产物不入库）
 archive/        备份 / 旧烘焙 / QA 产物（不打包）
 ```
 
-完整的数据重建顺序、端口和几何约束见根目录 `AGENTS.md`；模块分层与依赖规则见 `docs/ARCHITECTURE.md`。
+完整的数据重建顺序、端口和几何约束见根目录 `AGENTS.md`；模块分层与依赖规则见 `docs/ARCHITECTURE.md`；从原型到当前版本的实现与修改过程见 `docs/IMPLEMENTATION.md`。
 
 ## 操作
 
@@ -60,7 +61,7 @@ archive/        备份 / 旧烘焙 / QA 产物（不打包）
 
 - **1:1 地理路网**：33,960 条道路（机动车 27,395、步行 6,565），总里程 13,107km；2,808 座桥、343 条隧道、567 段铁路，26,192 个路口；另有水域 5,272 片、绿地 1,374 片、建筑 6,006 栋（城区另有程序化补建）。路网覆盖端州区、鼎湖区、高要区、四会市（东至永安、沙浦，西至金利、白土）。
 - **道路工程属性**：按 OSM `width / lanes / oneway / bridge / tunnel / layer` 生成车行道、人行道、天桥、隧道、桥梁、高架与高速；路面有路拱、车道线、停止线、斑马线、导流带和桥面伸缩缝。
-- **地形与高程**：AWS Terrarium z13 DEM 重采样为 20m 网格（3638×5197，int16），道路沿线加密采样并抬升，远景地形下沉避免吞路；西江、绥江、星湖、九坑河水库水面按真实轮廓生成，水位由 `Geo.levelForArea()` 统一计算，桥高与桥墩共用同一水位。
+- **地形与高程**：20m DEM 网格（3638×5197，int16）。2026-12 起端州/鼎湖/高要/四会窗口内为 FABDEM 地面 + SRTM 堤顶 + OSM 水面的融合高程，窗口外仍为 AWS Terrarium z13；道路沿线加密采样并抬升，远景地形下沉避免吞路；西江、绥江、星湖、九坑河水库水面按真实轮廓生成，水位由 `Geo.levelForArea()` 统一计算，桥高与桥墩共用同一水位。
 - **车辆物理**：1,580kg 车身、轴距/轮距/重心、6 挡自动变速箱、发动机扭矩曲线、滚动阻力/空气阻力、Pacejka 简化侧偏、载荷转移、坡度重力、路面摩擦（沥青/人行道/水面/草地）、ABS 与手刹。
 - **中国交通规则**：右侧通行、限速、单行道逆行、人行道占用、超速、碰撞；记分与罚款累计，HUD 实时显示。全图无信号灯，路口按“一慢二看三通过”和让右原则处理。
 - **纯驾驶场景**：只有玩家一辆车，没有 AI 车流；性能预算全部留给路网、地形和车辆物理。
@@ -94,6 +95,7 @@ archive/        备份 / 旧烘焙 / QA 产物（不打包）
 - 清除运行时缓存：DevTools → Application → IndexedDB → `realdrive.roadcache` 删除；或在页面控制台执行 `await __rd.world.roads.constructor.clearCache()`。
 - 强制重建：`RoadNetwork.create(geo, { forceRebuild: true })`；也可以换掉默认存储后端，传入任意实现 `JunctionBakeStore`（`load / save / clear`）的 `store`。
 - bake 只保存纯数据（完整 token、纵断面、环岛/隧道派生字段、路口进口、整板多边形、专用道），不保存 Three.js 几何/材质。
+- **本仓库不包含 bake 产物**（约 100MB，且随源码指纹失效）。首次 clone 启动会回退到现算并写 IndexedDB（约 77s）；需要 20s 级冷启动，在本地执行 `npm run bake:roads` 与 `npm run bake:props`。
 
 ### Props / Nature 预烘焙
 
@@ -153,5 +155,5 @@ npm run data:map
 
 - 道路、建筑、水域、铁路、桥隧：© OpenStreetMap contributors，ODbL。
 - 端州区/鼎湖区行政边界：阿里云 DataV 行政区划 GeoJSON，用于校正鼎湖完整范围。
-- 地形：AWS Terrarium Elevation Tiles。
+- 地形：FABDEM V1-2 + AWS Terrarium（SRTM）+ 省水利厅堤顶标高，融合为 20m 网格；原始瓦片不入库。
 - 仅用于学习与演示，请勿用于导航或工程决策。
