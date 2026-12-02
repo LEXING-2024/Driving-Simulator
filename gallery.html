@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>地标展厅 · REAL DRIVE</title>
+    <style>
+      :root {
+        --gold: #c9a24b;
+        --ink: #0a0c10;
+        --panel: rgba(11, 13, 18, 0.9);
+        --line: rgba(201, 162, 75, 0.28);
+        --text: #e9e3d5;
+        --muted: #9d978a;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; background: var(--ink); overflow: hidden; }
+      body { font-family: "PingFang SC", "Microsoft YaHei", "Helvetica Neue", sans-serif; color: var(--text); }
+      #scene { position: fixed; left: 244px; top: 0; width: calc(100% - 244px); height: 100%; display: block; touch-action: none; }
+      body.no-ui #scene { left: 0; width: 100%; }
+      body.no-ui .hud, body.no-ui .list, body.no-ui .info, body.no-ui .bottom, body.no-ui .keys { display: none !important; }
+      .hud { position: fixed; z-index: 10; pointer-events: none; }
+      .top { left: 22px; top: 20px; display: flex; align-items: flex-start; gap: 18px; }
+      .brand { border-left: 2px solid var(--gold); padding-left: 14px; }
+      .brand .kicker { font-size: 10px; letter-spacing: 0.32em; color: var(--gold); }
+      .brand h1 { margin: 4px 0 2px; font-size: 26px; letter-spacing: 0.12em; font-weight: 600; }
+      .brand h1 span { color: var(--gold); }
+      .brand .sub { font-size: 11px; color: var(--muted); letter-spacing: 0.08em; }
+      .panel {
+        pointer-events: auto; background: var(--panel); border: 1px solid var(--line);
+        border-radius: 10px; backdrop-filter: blur(8px);
+      }
+      .list { position: fixed; left: 22px; top: 108px; width: 208px; padding: 10px; z-index: 10; }
+      .list .row {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 7px 9px; border-radius: 7px; cursor: pointer; font-size: 13px;
+        color: #d8d2c4; transition: background 120ms, color 120ms;
+      }
+      .list .row:hover { background: rgba(201, 162, 75, 0.12); }
+      .list .row.on { background: rgba(201, 162, 75, 0.2); color: #fff2cf; }
+      .list .row b { font-weight: 500; }
+      .list .row span { font-size: 10px; color: var(--muted); letter-spacing: 0.06em; }
+      .list .head { font-size: 10px; letter-spacing: 0.2em; color: var(--muted); padding: 4px 8px 8px; }
+      .info { position: fixed; right: 22px; top: 20px; width: 252px; padding: 14px 16px; z-index: 10; }
+      .info .name { font-size: 20px; letter-spacing: 0.08em; }
+      .info .en { font-size: 10px; letter-spacing: 0.18em; color: var(--muted); margin-top: 2px; }
+      .info .meta { display: flex; gap: 16px; margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+      .info .meta div { font-size: 10px; color: var(--muted); letter-spacing: 0.06em; }
+      .info .meta b { display: block; font-size: 15px; color: var(--gold); font-weight: 500; margin-top: 2px; letter-spacing: 0.02em; }
+      .info .hint { margin-top: 10px; font-size: 10px; line-height: 1.6; color: var(--muted); }
+      .bottom { left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 8px; z-index: 10; }
+      .btn {
+        pointer-events: auto; cursor: pointer; border: 1px solid var(--line); color: #d8d2c4;
+        background: rgba(11, 13, 18, 0.82); border-radius: 7px; padding: 7px 11px; font-size: 11px;
+        letter-spacing: 0.06em; white-space: nowrap;
+      }
+      .btn:hover { border-color: var(--gold); color: #fff2cf; }
+      .btn.on { background: rgba(201, 162, 75, 0.22); border-color: var(--gold); color: #fff2cf; }
+      .keys { position: fixed; left: 50%; bottom: 54px; transform: translateX(-50%); z-index: 9;
+        font-size: 10px; color: rgba(233, 227, 213, 0.5); letter-spacing: 0.08em; white-space: nowrap; }
+      .keys b { color: rgba(201, 162, 75, 0.85); font-weight: 500; }
+      @media (max-width: 900px) {
+        .list { display: none; }
+        .info { width: 190px; }
+        #scene { left: 0; width: 100%; }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+
+    <div class="hud top">
+      <div class="brand">
+        <div class="kicker">ZHAOQING · LANDMARK GALLERY</div>
+        <h1>地标<span>展厅</span></h1>
+        <div class="sub">1:1 真实尺寸 · 13 处地标 · 与世界模式同一套构件</div>
+      </div>
+    </div>
+
+    <aside class="panel list" id="list">
+      <div class="head">EXHIBITS · 展品</div>
+    </aside>
+
+    <aside class="panel info">
+      <div class="name" id="info-name">总览</div>
+      <div class="en" id="info-en">OVERVIEW</div>
+      <div class="meta">
+        <div>总高<b id="info-height">—</b></div>
+        <div>占地<b id="info-size">—</b></div>
+        <div>三角面<b id="info-tris">—</b></div>
+      </div>
+      <div class="hint" id="info-hint">拖拽旋转 · 滚轮缩放 · 点击左侧展品聚焦</div>
+    </aside>
+
+    <div class="keys">
+      <b>← →</b> 切换展品 &nbsp;·&nbsp; <b>1–6</b> 视角 &nbsp;·&nbsp; <b>G</b> 独显 &nbsp;·&nbsp; <b>L</b> 标签 &nbsp;·&nbsp; <b>T</b> 时段 &nbsp;·&nbsp; <b>空格</b> 巡展 &nbsp;·&nbsp; <b>R</b> 总览
+    </div>
+
+    <div class="bottom">
+      <button class="btn" id="btn-prev">◀ 上一座</button>
+      <button class="btn" id="btn-overview">总览</button>
+      <button class="btn" id="btn-next">下一座 ▶</button>
+      <button class="btn" id="btn-solo">独显</button>
+      <button class="btn" id="btn-labels">标签</button>
+      <button class="btn" id="btn-time">白天</button>
+      <button class="btn" id="btn-tour">巡展</button>
+    </div>
+
+    <script type="module" src="/src/gallery.ts"></script>
+  </body>
+</html>

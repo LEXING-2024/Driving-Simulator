@@ -1,0 +1,7 @@
+[out:json][timeout:120];
+(
+way["natural"="water"](23.015,112.40,23.065,112.52);
+relation["natural"="water"](23.015,112.40,23.065,112.52);
+way["waterway"="river"](23.015,112.40,23.065,112.52);
+);
+out tags center;

@@ -1,0 +1,1 @@
+{"width":3638,"height":5197,"step":20,"west":112.18,"south":22.76,"east":112.89,"north":23.7,"origin":{"lon":112.5,"lat":23.05},"encoding":"int16","scale":0.1,"min":-10.9,"max":1004.5,"metersPerLon":102432.60368753257,"metersPerLat":110540,"source":"hybrid: FABDEM ground + SRTM levee crest + OSM water (4 districts), SRTM outside window"}

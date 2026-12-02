@@ -1,0 +1,40 @@
+# 依赖与构建产物
+node_modules/
+/dist
+dist/
+dist-*/
+*.tsbuildinfo
+
+# 大体量原始数据 / 参考资料 / 备份 / 生成物
+data/raw/
+reference/
+archive/
+outputs/
+.qa/
+.tmp/
+
+# 构建期预烘焙：体积大、随源码指纹失效，本地按需生成
+public/data/*-bake.json.gz
+
+# 根目录同名旧副本（运行时只读 public/data/ 下的版本）
+/dem.bin
+/dem.json
+/*-bake.json.gz
+
+# 跨项目共用的通用模板（本文配图不在本仓库）
+AI_FirstAuthor_Pipeline_General.md
+
+# 本地临时脚本与日志
+dev.log
+preview.log
+*.log
+*.bak
+*.bak-*
+*.old
+*.tmp
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

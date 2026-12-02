@@ -1,0 +1,73 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bake export</title>
+<script>
+const DB = 'realdrive.roadcache';
+const STORE = 'junction';
+const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const done = (tx) => new Promise((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); });
+async function openDb() {
+  return await new Promise((res, rej) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains(STORE)) r.result.createObjectStore(STORE); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+window.runExport = async () => {
+  let step = 'open';
+  try {
+  const db = await openDb();
+  step = 'keys';
+  // 每次查询用独立事务：IndexedDB 事务在 await 让出事件循环后会自动提交，
+  // 复用同一个事务再发请求会永远不回调。
+  let tx = db.transaction(STORE, 'readonly');
+  const allKeys = await req(tx.objectStore(STORE).getAllKeys());
+  await done(tx);
+  console.log('[export] keys', allKeys.length);
+  let data = null, key = null;
+  for (const k of allKeys) {
+    step = 'get';
+    tx = db.transaction(STORE, 'readonly');
+    const v = await req(tx.objectStore(STORE).get(k));
+    await done(tx);
+    if (v && v.schema === 3 && Array.isArray(v.baseTokens) && v.baseTokens.length) {
+      data = v;
+      key = k;
+      break;
+    }
+  }
+  step = 'close';
+  db.close();
+  if (!data) throw new Error('no schema-3 bake found');
+  step = 'stringify';
+  const json = JSON.stringify(data);
+  console.log('[export] json', json.length);
+  step = 'encode';
+  const bytes = new TextEncoder().encode(json);
+  console.log('[export] bytes', bytes.length);
+  step = 'write';
+  const CH = 1 << 20;
+  for (let off = 0; off < bytes.length; off += CH) {
+    const slice = bytes.subarray(off, Math.min(bytes.length, off + CH));
+    let s = '';
+    for (let i = 0; i < slice.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, slice.subarray(i, Math.min(slice.length, i + 0x8000)));
+    }
+    await window.writeBakeChunk(btoa(s), off);
+  }
+  return {
+    key,
+    jsonBytes: json.length,
+    gzBytes: 0,
+    tokens: data.baseTokens.length,
+    junctions: data.junctions.length,
+    plates: data.plates.length,
+    slipTokens: data.slipTokens.length,
+  };
+  } catch (err) {
+    console.error('[export] fail at', step, err && err.message, err && err.stack);
+    throw err;
+  }
+};
+</script>

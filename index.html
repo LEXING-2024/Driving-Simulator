@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#07080b" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>REAL DRIVE · 肇庆四区县</title>
+    <meta name="description" content="基于真实路网的肇庆端州、鼎湖、高要、四会 3D 开放驾驶世界" />
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="scene"></canvas>
+
+      <!-- 载入 -->
+      <section id="loading" class="screen loading">
+        <div class="load-bg"></div>
+        <div class="load-inner">
+          <div class="load-kicker">ZHAOQING · DUANZHOU / DINGHU</div>
+          <h1 class="load-title">REAL<span>DRIVE</span></h1>
+          <div class="load-sub">真实路网 · 1:1 端州 / 鼎湖 / 高要 / 四会</div>
+          <div class="load-bar"><i></i></div>
+          <div class="load-status">正在载入城市数据…</div>
+          <div class="load-facts" id="load-fact">西江大桥 · 全长 1.6 km</div>
+        </div>
+      </section>
+
+      <!-- 首页 -->
+      <section id="menu" class="screen menu hidden">
+        <div class="menu-scene">
+          <div class="sky-glow"></div>
+          <div class="sun"></div>
+          <div class="ridge ridge-far"></div>
+          <div class="ridge ridge-mid"></div>
+          <div class="cityline"></div>
+          <div class="waterline"></div>
+          <div class="grain"></div>
+        </div>
+
+        <header class="menu-top">
+          <div class="brand">
+            <div class="brand-mark">RD</div>
+            <div class="brand-text"><b>REAL DRIVE</b><span>肇庆 · 四区县路网</span></div>
+          </div>
+          <div class="menu-meta">
+            <span>OPEN WORLD DRIVING</span>
+            <span class="dot"></span>
+            <span id="menu-clock">18:42</span>
+          </div>
+        </header>
+
+        <div class="menu-body">
+          <div class="menu-main">
+            <div class="chapter">CHAPTER 01 · 西江两岸</div>
+            <h1 class="hero-title">
+              <span>端州<b>·</b>鼎湖</span>
+              <em>高要<b>·</b>四会</em>
+            </h1>
+            <p class="hero-desc">端州古城、星湖环湖路、西江大桥与绥江两岸——1:1 OSM 路网连片可驾驶。<br />真实桥梁、隧道、环岛与立交，按中国交通规则行车。</p>
+
+            <div class="world-index">
+              <div><b id="stat-km">13,107</b><span>公里道路</span></div>
+              <div><b id="stat-bridge">2,808</b><span>座桥梁</span></div>
+              <div><b id="stat-tunnel">343</b><span>条隧道</span></div>
+              <div><b id="stat-junction">5,722</b><span>个路口</span></div>
+            </div>
+          </div>
+
+          <aside class="menu-deck">
+            <div class="deck-head"><span>DRIVE BRIEF</span><b>出发简报</b></div>
+
+            <div class="deck-spawn">
+              <div class="deck-spawn-copy"><span>SPAWN POINT · 出生点</span><b id="spawn-name">随机 · 城区道路</b></div>
+              <div class="spawn-btns">
+                <button id="btn-spawn-map" class="spawn-btn">地图选点</button>
+                <button id="btn-spawn-random" class="spawn-btn ghost">随机</button>
+              </div>
+            </div>
+
+            <button id="btn-start" class="btn btn-primary">
+              <span class="btn-no">01</span>
+              <span class="btn-label">开始驾驶<small id="spawn-hint">自由漫游 · 随机城区</small></span>
+              <span class="btn-arrow">→</span>
+            </button>
+
+            <button id="btn-rules" class="btn btn-outline deck-rule">
+              <span class="btn-icon">§</span>
+              <span class="btn-label">交通规则<small>让行 / 限速 / 记分</small></span>
+              <span class="btn-arrow">→</span>
+            </button>
+
+            <div class="menu-subactions">
+              <button id="btn-settings" class="link-btn">设置</button>
+              <button id="btn-about" class="link-btn">关于本作</button>
+              <button id="btn-map" class="link-btn">城市地图</button>
+              <a class="link-btn" href="./car.html" target="_blank" rel="noopener">车辆调试台</a>
+            </div>
+
+            <div class="deck-foot"><span>WASD 驾驶 · C 视角</span><span>ESC 暂停</span></div>
+          </aside>
+        </div>
+
+        <footer class="menu-bottom">
+          <div class="chip"><b>1:1</b><span>OSM 真实路网</span></div>
+          <div class="chip"><b>60</b><span>Hz 车辆物理</span></div>
+          <div class="chip"><b>CN</b><span>中国交通规则</span></div>
+          <div class="version">v1.0 · REAL DRIVE ENGINE</div>
+        </footer>
+      </section>
+
+      <!-- 游戏 HUD -->
+      <div id="hud" class="hud hidden">
+        <div class="hud-top-left">
+          <div class="loc">
+            <span class="loc-district" id="hud-district">端州区</span>
+            <span class="loc-road" id="hud-road">端州四路</span>
+          </div>
+          <div class="env"><span id="hud-clock">18:42</span><span class="sep">/</span><span id="hud-weather">晴 · 26°C</span><span class="sep" id="hud-alt-sep">/</span><span id="hud-alt">海拔 12 m</span></div>
+        </div>
+
+        <div class="hud-top-right">
+          <div class="wanted" id="wanted">
+            <span class="wanted-label">通缉</span>
+            <div class="stars" id="stars"></div>
+          </div>
+          <div class="score">
+            <span>违章记分</span><b id="hud-points">0</b><span>分</span>
+            <span class="fines">罚款 ¥<b id="hud-fine">0</b></span>
+          </div>
+        </div>
+
+        <div class="hud-toast" id="toast"></div>
+
+        <div class="hud-bottom-left">
+          <div class="minimap-wrap">
+            <canvas id="minimap" width="360" height="418"></canvas>
+            <div class="minimap-ring"></div>
+          </div>
+          <div class="minimap-info"><span id="hud-speedlimit">50</span><small>限速 km/h</small></div>
+        </div>
+
+        <div class="hud-bottom-right">
+          <div class="gauge">
+            <div class="gauge-rpm"><i id="rpm-bar"></i></div>
+            <div class="gauge-main">
+              <div class="gear" id="hud-gear">D</div>
+              <div class="speed"><b id="hud-speed">0</b><span>km/h</span></div>
+            </div>
+            <div class="gauge-sub"><span id="hud-gear-num">D1</span><span id="hud-mode">自动</span><span id="hud-abs">ABS</span></div>
+          </div>
+        </div>
+
+        <div class="hud-hints">
+          <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 驾驶</span>
+          <span><kbd>Space</kbd> 手刹</span>
+          <span><kbd>C</kbd> 视角</span>
+          <span><kbd>V</kbd> 海拔</span>
+          <span><kbd>Esc</kbd> 地图菜单</span>
+        </div>
+
+        <div class="hud-center" id="hud-center"></div>
+        <div class="hud-damage" id="hud-damage"><i></i></div>
+      </div>
+
+      <!-- 暂停：GTA6 风格地图优先菜单 -->
+      <section id="pause" class="screen overlay hidden pause-screen">
+        <div class="pause-map-stage">
+          <canvas id="pause-map"></canvas>
+          <div class="pause-map-top">
+            <div class="pause-map-title">
+              <span>肇庆 · 四区县</span>
+              <b id="pause-location">端州四路</b>
+            </div>
+            <div class="pause-map-actions">
+              <button id="pause-theme" class="map-chip" title="切换地图配色">◐ 浅色地图</button>
+              <button id="pause-zoom-out" class="map-chip square" title="缩小">−</button>
+              <button id="pause-zoom-in" class="map-chip square" title="放大">＋</button>
+              <button id="pause-reset" class="map-chip" title="显示完整行政区">全图</button>
+            </div>
+          </div>
+          <div class="pause-map-hint">矢量地图 · 滚轮缩放 · 拖拽平移 · 双击放大</div>
+          <div class="pause-legend">
+            <span><i class="lg-motor"></i>高速公路 / 快速路</span>
+            <span><i class="lg-main"></i>主干路</span>
+            <span><i class="lg-street"></i>次干路 / 支路</span>
+            <span><i class="lg-hsr"></i>高速铁路 双线</span>
+            <span><i class="lg-rail"></i>普速铁路 虚线</span>
+            <span><i class="lg-water"></i>水域</span>
+            <span><i class="lg-grass"></i>绿地</span>
+            <span><i class="lg-forest"></i>林地 / 山体</span>
+            <span><i class="lg-district"></i>区县界</span>
+          </div>
+        </div>
+
+        <div class="pause-shell">
+          <header class="pause-head">
+            <div class="pause-kicker">PAUSED · ZHAOQING</div>
+            <h2>暂停</h2>
+            <div class="pause-stars">★★★★★</div>
+          </header>
+          <div class="pause-body">
+            <nav class="pause-nav">
+              <button class="pause-item active" id="btn-resume">
+                <span class="pause-idx">01</span><b>继续驾驶</b><small>RESUME</small><i>→</i>
+              </button>
+              <button class="pause-item" id="btn-pause-map">
+                <span class="pause-idx">02</span><b>全屏地图</b><small>FULL MAP · 矢量缩放</small><i>↗</i>
+              </button>
+              <button class="pause-item" id="btn-pause-rules">
+                <span class="pause-idx">03</span><b>交通规则</b><small>中国道路交通法 · 简约 / 完整</small><i>→</i>
+              </button>
+              <button class="pause-item" id="btn-pause-settings">
+                <span class="pause-idx">04</span><b>设置</b><small>画质 · 地图 · 声音</small><i>→</i>
+              </button>
+              <button class="pause-item danger" id="btn-exit">
+                <span class="pause-idx">05</span><b>返回首页</b><small>EXIT TO MENU</small><i>→</i>
+              </button>
+            </nav>
+          </div>
+          <div class="pause-stats">
+            <div><span>本次里程</span><b id="pause-dist">0.0</b><small>km</small></div>
+            <div><span>最高速度</span><b id="pause-top">0</b><small>km/h</small></div>
+            <div><span>违章</span><b id="pause-violations">0</b><small>次</small></div>
+          </div>
+          <div class="pause-foot"><span>REAL DRIVE · ZHAOQING</span><span>ESC 继续驾驶</span></div>
+        </div>
+      </section>
+
+      <!-- 规则 -->
+      <section id="rules" class="screen overlay hidden">
+        <div class="rules-panel">
+          <header class="rules-head">
+            <div>
+              <div class="rules-kicker">中华人民共和国道路交通安全法</div>
+              <h2 id="rules-title">交通规则</h2>
+            </div>
+            <div class="rules-tabs" id="rules-tabs">
+              <button data-mode="simple" class="active">简约版</button>
+              <button data-mode="detail">详细版</button>
+            </div>
+            <button class="close-btn" data-close="rules">✕</button>
+          </header>
+          <div class="rules-body" id="rules-body"></div>
+          <footer class="rules-foot"><span>依据《道路交通安全法》及实施条例、《道路交通安全违法行为记分管理办法》（2022）</span><span>驾驶前请仔细阅读</span></footer>
+        </div>
+      </section>
+
+      <!-- 设置 -->
+      <section id="settings" class="screen overlay hidden">
+        <div class="settings-panel">
+          <header class="rules-head">
+            <div><div class="rules-kicker">SYSTEM</div><h2>设置</h2></div>
+            <button class="close-btn" data-close="settings">✕</button>
+          </header>
+          <div class="settings-body">
+            <label class="setting"><span>画质</span>
+              <select id="set-quality"><option value="low">流畅</option><option value="medium" selected>均衡</option><option value="high">精细</option></select>
+            </label>
+            <label class="setting"><span>阴影</span><input id="set-shadows" type="checkbox" checked /></label>
+            <label class="setting"><span>雨天</span><input id="set-rain" type="checkbox" /></label>
+            <label class="setting"><span>时间</span>
+              <select id="set-time"><option value="dusk" selected>黄昏</option><option value="day">正午</option><option value="night">夜晚</option></select>
+            </label>
+            <label class="setting"><span>音量</span><input id="set-volume" type="range" min="0" max="100" value="55" /></label>
+            <label class="setting"><span>转向灵敏度</span><input id="set-steer" type="range" min="50" max="150" value="100" /></label>
+            <label class="setting"><span>地图配色</span>
+              <select id="set-maptheme"><option value="dark" selected>深色地图</option><option value="light">浅色地图</option></select>
+            </label>
+            <label class="setting"><span>小地图旋转</span><input id="set-maprotate" type="checkbox" checked /></label>
+            <label class="setting"><span>海拔显示</span><input id="set-altitude" type="checkbox" checked /></label>
+          </div>
+          <footer class="rules-foot"><span>画质会实时生效，帧率不足时自动降级。</span><button class="link-btn" id="btn-reset-save">清除本地记录</button></footer>
+        </div>
+      </section>
+
+      <!-- 全屏地图 -->
+      <section id="bigmap" class="screen overlay hidden">
+        <div class="bigmap-panel">
+          <header class="rules-head">
+            <div><div class="rules-kicker">ZHAOQING CITY · 端州 / 鼎湖 / 高要 / 四会</div><h2>城市地图</h2></div>
+            <div class="bigmap-tools">
+              <button id="map-theme" class="wide" title="切换地图配色">◐ 浅色地图</button>
+              <button id="map-zoom-out" title="缩小">−</button>
+              <button id="map-zoom-in" title="放大">＋</button>
+              <button id="map-reset" class="wide" title="显示完整行政区">全图</button>
+            </div>
+            <button class="close-btn" data-close="bigmap">✕</button>
+          </header>
+          <div class="bigmap-wrap">
+            <canvas id="bigmap-canvas"></canvas>
+            <div class="bigmap-legend">
+              <span><i class="lg-motor"></i>高速公路 / 快速路</span>
+              <span><i class="lg-main"></i>主干路</span>
+              <span><i class="lg-street"></i>次干路 / 支路</span>
+              <span><i class="lg-hsr"></i>高速铁路 双线</span>
+              <span><i class="lg-rail"></i>普速铁路 虚线</span>
+              <span><i class="lg-water"></i>水域</span>
+              <span><i class="lg-grass"></i>绿地</span>
+              <span><i class="lg-forest"></i>林地 / 山体</span>
+              <span><i class="lg-district"></i>区县界</span>
+            </div>
+            <div class="bigmap-hint" id="bigmap-hint">矢量地图 · 滚轮缩放 · 拖拽平移 · 双击放大</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 关于 -->
+      <section id="about" class="screen overlay hidden">
+        <div class="about-panel">
+          <header class="rules-head">
+            <div><div class="rules-kicker">ABOUT</div><h2>关于本作</h2></div>
+            <button class="close-btn" data-close="about">✕</button>
+          </header>
+          <div class="about-body">
+            <p class="about-lead">一个把肇庆端州、鼎湖、高要、四会真实道路搬进浏览器的 3D 开放驾驶世界。</p>
+            <div class="about-grid">
+              <div><b>真实路网</b><span>OpenStreetMap 1:1 道路中心线，机动车道、人行道、天桥、隧道、桥梁、高架与铁路全部保留。</span></div>
+              <div><b>真实地形</b><span>AWS Terrain Tiles 高程数据，北岭山、鼎湖山、高要丘陵与四会山地、西江与绥江的坡度被还原。</span></div>
+              <div><b>车辆物理</b><span>60Hz 固定步长，轮胎侧偏、摩擦圆、载荷转移、坡度重力与 6AT 变速箱。</span></div>
+              <div><b>中国规则</b><span>红灯停、绿灯行、右转礼让、限速、导向车道、记分与罚款。</span></div>
+            </div>
+            <p class="about-note">道路数据 © OpenStreetMap contributors（ODbL）。地形数据 © AWS / Mapzen。本作为非商业性技术演示，交通规则以现行法规为参考，实际驾驶请以现场标志为准。</p>
+          </div>
+        </div>
+      </section>
+
+      <div id="fatal" class="fatal hidden"><div><h3>载入失败</h3><p id="fatal-msg"></p><button class="btn btn-outline" onclick="location.reload()">重新载入</button></div></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

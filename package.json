@@ -1,0 +1,29 @@
+{
+  "name": "zhaoqing-real-drive",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "prebuild": "node tools/clean-dist.cjs",
+    "build": "tsc --noEmit && vite build",
+    "bake:roads": "node tools/bake-roads.cjs",
+    "bake:props": "node tools/bake-props.cjs",
+    "preview": "vite preview --host 127.0.0.1",
+    "data:dem": "node tools/fetch-dem.mjs",
+    "data:water": "node tools/merge-water.mjs",
+    "data:map": "node tools/build-map.mjs"
+  },
+  "dependencies": {
+    "three": "0.169.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.5",
+    "@types/three": "^0.169.0",
+    "pngjs": "^7.0.0",
+    "puppeteer-core": "^23.11.1",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10"
+  }
+}
