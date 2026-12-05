@@ -8,12 +8,15 @@
 public/data/
   world.json              OSM 归一化后的真实路网/建筑/水系/行政区
   dem.json + dem.bin      DEM 元信息与 int16 高程
+  terrain/                离线地形瓦片（manifest + 5m/1m，313 块，已入库）
+  road-topology.json      v2 路网拓扑（节点/腿/环岛/跨层边）
+  road2-gallery.json      路口画廊选点
   road-bake.json.gz       构建期预烘焙：token、纵断面、路口、整板
   props-bake.json.gz      路灯/护栏/桥墩等静态点位
   nature-bake.json.gz     树木点位
 ```
 
-这些文件由 `npm run data:*` / `npm run bake:*` 生成，`vite build` 会原样复制到 `dist/data`。**不要手工放备份文件到这里**，否则会被打进构建产物。
+这些文件由 `npm run data:*` / `npm run bake:*` 生成，`vite build` 会原样复制到 `dist/data`。`*-bake.json.gz` 不入库（本地生成）；`terrain/` 是可直接分发的成品，随仓库提交。**不要手工放备份文件到这里**，否则会被打进构建产物。
 
 ## 原始输入（不进入运行时）
 

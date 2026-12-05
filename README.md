@@ -38,7 +38,7 @@ src/
 data/
   raw/          OSM / DEM 原始输入（不入库、不打包）
   queries/      Overpass 查询快照（不打包）
-public/data/    运行时数据（构建复制；bake 产物不入库）
+public/data/    运行时数据（构建复制；road-bake 等大 bake 产物不入库，terrain 瓦片随仓库分发）
 archive/        备份 / 旧烘焙 / QA 产物（不打包）
 ```
 
@@ -95,7 +95,7 @@ archive/        备份 / 旧烘焙 / QA 产物（不打包）
 - 清除运行时缓存：DevTools → Application → IndexedDB → `realdrive.roadcache` 删除；或在页面控制台执行 `await __rd.world.roads.constructor.clearCache()`。
 - 强制重建：`RoadNetwork.create(geo, { forceRebuild: true })`；也可以换掉默认存储后端，传入任意实现 `JunctionBakeStore`（`load / save / clear`）的 `store`。
 - bake 只保存纯数据（完整 token、纵断面、环岛/隧道派生字段、路口进口、整板多边形、专用道），不保存 Three.js 几何/材质。
-- **本仓库不包含 bake 产物**（约 100MB，且随源码指纹失效）。首次 clone 启动会回退到现算并写 IndexedDB（约 77s）；需要 20s 级冷启动，在本地执行 `npm run bake:roads` 与 `npm run bake:props`。
+- **本仓库不包含 road-bake / props-bake / nature-bake 产物**（合计约 100MB，且随源码指纹失效）。`public/data/terrain/` 的 5m/1m 瓦片是例外，已随仓库分发（313 块 / 11.6 MiB），克隆后无需重烘地形。首次 clone 启动会回退到现算并写 IndexedDB（约 77s）；需要 20s 级冷启动，在本地执行 `npm run bake:roads` 与 `npm run bake:props`。
 
 ### Props / Nature 预烘焙
 
@@ -128,7 +128,7 @@ src/
   vehicle/             车辆模型、物理、相机
   sim/                 中国交通规则
   ui/                  首页/HUD/规则/大地图/小地图
-public/data/           world.json、dem.bin、dem.json
+public/data/           world.json、dem.bin、dem.json、terrain/、road-topology.json
 tools/                 OSM / DEM 抓取与地图编译脚本
 data/raw/              原始 Overpass / DEM 瓦片
 ```

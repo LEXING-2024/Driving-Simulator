@@ -440,12 +440,12 @@ clamp / damp / smoothstep / wrapAngle / rad / hash2(x,z) / RNG(seed)
 
 ```
 public/data/terrain/
-  manifest.json           版本/格式/20m base 指针 + 324 条瓦片索引
+  manifest.json           版本/格式/20m base 指针 + 313 条瓦片索引
   5m/5m_<x0>_<z0>.bin     202 块，端州/鼎湖，按 600m 切块
-  1m/1m_<x0>_<z0>.bin     122 块，牌坊/大冲/隧道洞口与明挖洞身，按 300m 切块
+  1m/1m_<x0>_<z0>.bin     111 块，牌坊/大冲/隧道洞口与明挖洞身，按 300m 切块
 ```
 
-- 当前实测：**324 块 / 12.29 MiB**（含 manifest 12.40 MiB）；加 `dem.bin` 36.06 MiB，离线地形总包约 **48.4 MiB（50.7 MB）**。不要凭 1m 块数 × 300×300 估大小，很多块是 20–160m 的洞口/边条。
+- 当前实测（2026-12-05 重烘）：**313 块 / 11.64 MiB**（含 manifest 11.74 MiB）；加 `dem.bin` 36.06 MiB，离线地形总包约 **47.8 MiB（50.1 MB）**。不要凭 1m 块数 × 300×300 估大小，很多块是 20–160m 的洞口/边条。
 - 格式固定 `int16-le`，`heightScale 0.1`、`heightOffset 0`；采样数是 `(nx+1)*(nz+1)`，按行优先。manifest 的 `base` 指向 `../dem.bin`，不要另拷一份 20m 数据。
 - `TerrainTileSet.load()` 在首屏**并发 8 路全量读取**所有块并解码成 `Float32Array`（运行内存约两倍于磁盘）。`Terrain.loadTileSet()` 在路网之后、`setRoads()` 之前 await，保证首帧就近块用离线高度。
 - **任意一块缺失/字节数不符，整套 tileset throw，Terrain 自动回退运行时生成**（`console.warn` 会打印具体文件）。所以发布前必须核对 `manifest.tiles.length` 与实际 `.bin` 数量、每条 `bytes`。
