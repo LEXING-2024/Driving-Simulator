@@ -29,6 +29,8 @@ export class Geo {
    * 全图存一份 Float32 要 75MB，核显共享显存会被挤爆（shader 编译直接 OOM 黑屏）。
    */
   private gbox: { x0: number; z0: number; w: number; h: number; data: Int16Array }[] = [];
+  /** 建筑 footprint 索引（含 bbox），给“洞口是否落在建筑里”这类低频查询用。 */
+  private bldIndex: { p: number[][]; minX: number; maxX: number; minZ: number; maxZ: number }[] | null = null;
 
   /**
    * 水位（唯一实现）。水面 mesh、桥面标高、桥墩入水深度、铁路跨水高度全读这个值。
@@ -514,6 +516,7 @@ export class Geo {
       p: number[][];
       elev: number[];
       w?: number;
+      c?: string;
       b: number;
       u: number;
       bb?: [number, number, number, number];
@@ -522,6 +525,57 @@ export class Geo {
     const STEP = this.meta.step;
     const t0 = performance.now();
     let n = 0;
+    /**
+     * 隧道洞口 6m 内的 steps 是**地下通道的出入口楼梯**，不是地面道路：
+     * 它们的 `elev` 是梯段标高（比地面低 3~8m），按 20m 格角压下去会在洞口旁
+     * 压出一个 20m 见方、4~5m 深的方坑（端州四路地下通道实测 5.04 vs 周围 9.01，
+     * 1m 瓦片逐点继承 groundAt 后就是一个大坑）。
+     * 这类 token 交给 `Terrain.carveTunnelOpenings` 用窄半径挖槽，这里必须整条跳过。
+     */
+    const portalPts: number[][] = [];
+    for (const t of tokens) {
+      if (!t.u || t.p.length < 2) continue;
+      portalPts.push(t.p[0], t.p[t.p.length - 1]);
+    }
+    // 必须只算一次：这段在 13 个地面分块 × 5.2 万 token 的内层循环里，
+    // 就地判断会退化成 27 亿次 hypot，直接卡死启动。
+    const portalStep = new Set<object>();
+    if (portalPts.length) {
+      for (const t of tokens) {
+        if (t.c !== 'steps' || t.p.length < 2) continue;
+        const q0 = t.p[0];
+        const q1 = t.p[t.p.length - 1];
+        for (const r of portalPts) {
+          if (Math.hypot(q0[0] - r[0], q0[1] - r[1]) < 12 || Math.hypot(q1[0] - r[0], q1[1] - r[1]) < 12) {
+            portalStep.add(t);
+            break;
+          }
+        }
+      }
+    }
+    /**
+     * 下沉引道（隧道敞开段）：`u=0` 的普通道路，但纵断面被拉到自然地面以下。
+     * 这类 token **不能压地面场** —— 它自己就是要被挖开的，压下去会让 1m 瓦片
+     * 继承一个 20m 宽、几米深的浅坑（东进大道隧道北引道实测 elev -0.43 / DEM 6.78，
+     * 引道被地形埋掉 7m，玩家看到的是草地而不是路面）。
+     * 判据用**原始 DEM**，不能用 `groundAt` —— groundAt 已经被这里压过了。
+     */
+    const sunken = new Set<object>();
+    for (const t of tokens) {
+      if (t.u || t.b || t.p.length < 2 || !t.elev || t.elev.length < 2) continue;
+      // 只认贴着隧道洞口的：全图低于 DEM 2m 的挖方路有 1400+ 条，全跳过会把
+      // 山区路堑整片留在 20m 栅格上，反而多出一堆台阶。
+      let near = false;
+      for (const q of [t.p[0], t.p[t.p.length - 1]]) {
+        for (const r of portalPts) {
+          if (Math.hypot(q[0] - r[0], q[1] - r[1]) < 300) { near = true; break; }
+        }
+        if (near) break;
+      }
+      if (!near) continue;
+      const k = t.p.length >> 1;
+      if (t.elev[k] < this.heightAt(t.p[k][0], t.p[k][1]) - 2) sunken.add(t);
+    }
     // 先补全 bbox：Tokens.bb 是可选的，缺了就会退化成"每个分块都扫全部 token"，
     // 13 个地面分块 × 130 万采样点直接卡死启动（实测 4 分钟以上）。
     const tb = tokens.map((t) => {
@@ -542,9 +596,16 @@ export class Geo {
       for (let ti = 0; ti < tokens.length; ti++) {
         const t = tokens[ti];
         if (t.b || t.u || t.p.length < 2) continue;
+        if (portalStep.has(t)) continue; // 洞口楼梯：elev 是梯段标高，不是地面
+        if (sunken.has(t)) continue; // 下沉引道：本身要被挖开，不能压地面场
         const bb = tb[ti];
         if (bb[2] < g.x0 || bb[0] > maxX || bb[3] < g.z0 || bb[1] > maxZ) continue;
         const half = (t.w ?? 6) / 2;
+        // 一个格角离中线超过「半宽 + 路肩 2m + 半格」就不可能还压在这条路下面，
+        // 不能再把它的标高写过去。旧写法把整格四角无条件压到 target：窄路（尤其
+        // 下沉引道 11m 宽、路床 -1.2）会把 20m 格角一路压到 15~20m 外，
+        // 隔壁地面道路脚下的地面场被拉到 -1.2，烤进 1m 瓦片就是一个大坑。
+        const reach = half + 2 + STEP * 0.5;
         // 横向采样：路中 + 两侧路肩。只压中线会在 20m 网格上漏格，
         // 路口处留下棋盘状 +0.1m 的小鼓包（路侧那道细台阶）。
         const offs = [0, half + 2, -(half + 2)];
@@ -571,6 +632,9 @@ export class Geo {
                 const gi = i0 + di;
                 const gj = j0 + dj;
                 if (gi < 0 || gj < 0 || gi > g.w - 1 || gj > g.h - 1) continue;
+                const cx = g.x0 + gi * STEP;
+                const cz = g.z0 + gj * STEP;
+                if (Math.hypot(cx - t.p[i][0], cz - t.p[i][1]) > reach) continue;
                 const k = gj * g.w + gi;
                 if (g.data[k] === -32768 || target < g.data[k]) {
                   g.data[k] = target;
@@ -644,8 +708,48 @@ export class Geo {
     return (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
   }
 
-  normalAt(x: number, z: number): [number, number, number] {
-    const e = 2.5;
+  /**
+   * 点是否落在建筑 footprint 内（pad>0 时把外墙外扩 pad 米也算）。
+   * 只给隧道洞口/地形开挖这类一次性判断用，不参与逐帧物理。
+   */
+  isInsideBuilding(x: number, z: number, pad = 0): boolean {
+    if (!this.world?.buildings?.length) return false;
+    if (!this.bldIndex) {
+      const list: { p: number[][]; minX: number; maxX: number; minZ: number; maxZ: number }[] = [];
+      for (const b of this.world.buildings) {
+        const p = b.p;
+        if (!p || p.length < 3) continue;
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (const q of p) {
+          if (q[0] < minX) minX = q[0];
+          if (q[0] > maxX) maxX = q[0];
+          if (q[1] < minZ) minZ = q[1];
+          if (q[1] > maxZ) maxZ = q[1];
+        }
+        list.push({ p, minX, maxX, minZ, maxZ });
+      }
+      this.bldIndex = list;
+    }
+    for (const b of this.bldIndex) {
+      if (x < b.minX - pad || x > b.maxX + pad || z < b.minZ - pad || z > b.maxZ + pad) continue;
+      if (pointInPoly(x, z, b.p)) return true;
+      if (pad <= 0) continue;
+      // pad 用“到多边形边”的距离，避免只测包围盒把建筑外的洞口误判成建筑内。
+      for (let i = 0, j = b.p.length - 1; i < b.p.length; j = i++) {
+        const ax = b.p[j][0], az = b.p[j][1];
+        const bx = b.p[i][0], bz = b.p[i][1];
+        const dx = bx - ax, dz = bz - az;
+        const len2 = dx * dx + dz * dz || 1;
+        let u = ((x - ax) * dx + (z - az) * dz) / len2;
+        u = u < 0 ? 0 : u > 1 ? 1 : u;
+        const px = ax + dx * u, pz = az + dz * u;
+        if (Math.hypot(x - px, z - pz) <= pad) return true;
+      }
+    }
+    return false;
+  }
+
+  normalAt(x: number, z: number): [number, number, number] {    const e = 2.5;
     const hl = this.heightAt(x - e, z);
     const hr = this.heightAt(x + e, z);
     const hd = this.heightAt(x, z - e);

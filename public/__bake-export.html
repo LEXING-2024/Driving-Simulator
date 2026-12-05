@@ -44,21 +44,29 @@ window.runExport = async () => {
   const json = JSON.stringify(data);
   console.log('[export] json', json.length);
   step = 'encode';
-  const bytes = new TextEncoder().encode(json);
-  console.log('[export] bytes', bytes.length);
-  step = 'write';
-  const CH = 1 << 20;
-  for (let off = 0; off < bytes.length; off += CH) {
-    const slice = bytes.subarray(off, Math.min(bytes.length, off + CH));
+  // 分块编码：269MB 的 JSON 一次性 TextEncoder.encode 会把渲染进程撑爆。
+  // 每 2M 字符编码、转 base64、写出，再复用，峰值只有几 MB。
+  const enc = new TextEncoder();
+  const CH = 2 << 20;
+  let byteOff = 0;
+  let off = 0;
+  while (off < json.length) {
+    let end = Math.min(json.length, off + CH);
+    const last = json.charCodeAt(end - 1);
+    if (end < json.length && last >= 0xd800 && last <= 0xdbff) end--; // 不劈开代理对
+    const part = enc.encode(json.slice(off, end));
     let s = '';
-    for (let i = 0; i < slice.length; i += 0x8000) {
-      s += String.fromCharCode.apply(null, slice.subarray(i, Math.min(slice.length, i + 0x8000)));
+    for (let i = 0; i < part.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, part.subarray(i, Math.min(part.length, i + 0x8000)));
     }
-    await window.writeBakeChunk(btoa(s), off);
+    await window.writeBakeChunk(btoa(s), byteOff);
+    byteOff += part.length;
+    off = end;
   }
+  console.log('[export] bytes', byteOff);
   return {
     key,
-    jsonBytes: json.length,
+    jsonBytes: byteOff,
     gzBytes: 0,
     tokens: data.baseTokens.length,
     junctions: data.junctions.length,

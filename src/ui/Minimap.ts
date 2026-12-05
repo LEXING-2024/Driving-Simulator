@@ -187,6 +187,8 @@ interface RenderOptions {
   player?: boolean;
   chrome?: boolean;
   relief?: boolean;
+  /** 交互中的低分辨率重绘：跳过建筑、降低晕渲采样，避免缩放手势被细节拖慢。 */
+  quick?: boolean;
   worldClip?: Bounds;
   background?: boolean;
 }
@@ -285,6 +287,10 @@ export class MapRenderer {
   onPick?: (x: number, z: number) => void;
 
   private frame: Bounds;
+  /** 大地图首屏取景（端州 + 鼎湖）；绘制坐标原点仍是全域 frame。 */
+  private focusFrame: Bounds;
+  /** 全域外接矩形：世界层永远按它铺满，拖到端州/鼎湖之外也不会露黑边。 */
+  private fullFrame: Bounds;
   private roads = new Map<string, RoadFeature[]>();
   private roadLabels: { name: string; x: number; z: number; a: number; b: Bounds }[] = [];
   private land: AreaFeature[] = [];
@@ -301,6 +307,50 @@ export class MapRenderer {
   private reliefImgKey = '';
   private bigView: View = { k: 0, x: 0, y: 0 };
   private pauseView: View = { k: 0, x: 0, y: 0 };
+  /**
+   * 缩放动画：目标视图与实际视图分离。
+   * 滚轮只改 target，rAF 里把实际 view 指数逼近 target，手势期间只变换预览层；
+   * 停手 420ms 后再用全分辨率提交一次。
+   */
+  private zoomState: {
+    kind: 'big' | 'pause';
+    target: View;
+    raf: number | null;
+    settle: number | null;
+    last: number;
+  } | null = null;
+  /** 标签/玩家/比例尺单独一层，缩放时不被底图位图一起放大。 */
+  private bigLabels?: HTMLCanvasElement;
+  private pauseLabels?: HTMLCanvasElement;
+  /**
+   * 手势底图快照：滚轮/拖拽期间预览层只做 CSS transform，不再逐帧重绘矢量。
+   * 标签层始终按屏幕字号重画，所以位图缩放不会把地名一起拉大。
+   */
+  private gestureSnap: Record<'big' | 'pause', { view: View; cssW: number; cssH: number } | null> = {
+    big: null,
+    pause: null,
+  };
+  /** 手势预览层：内容 = 手势开始时的底图快照，缩放/平移只改它的 CSS transform。 */
+  private previewLayers: Record<'big' | 'pause', HTMLCanvasElement | null> = { big: null, pause: null };
+  /** 预览层是否已经预先拷贝好当前底图；避免第一格滚轮才新建 canvas 造成一帧空白。 */
+  private previewReady: Record<'big' | 'pause', boolean> = { big: false, pause: false };
+  /** 全图低分辨率底图（canvas 源），缩得比快照更小时由各 pane 的世界层补边。 */
+  private worldBase: { canvas: HTMLCanvasElement; view: View; cssW: number; cssH: number } | null = null;
+  private worldLayers: Record<'big' | 'pause', HTMLCanvasElement | null> = { big: null, pause: null };
+  private worldBasePending = false;
+  /** 停手后的全质量帧先画进离屏，再作为顶层 canvas 淡入，避免“糊→清晰”一帧硬跳。 */
+  private mapFade: {
+    kind: 'big' | 'pause';
+    canvas: HTMLCanvasElement;
+    view: View;
+    cssW: number;
+    cssH: number;
+    dpr: number;
+    start: number;
+    raf: number | null;
+  } | null = null;
+  /** 当前画布实际使用的渲染倍率；拖拽/缩放结束时要补一帧全分辨率。 */
+  private viewQuality: Record<'big' | 'pause', number> = { big: 1, pause: 1 };
   private bigSize = '';
   private pauseSize = '';
   private lastV?: Vehicle;
@@ -311,6 +361,10 @@ export class MapRenderer {
   private dragY = 0;
   private dragMoved = false;
   private dragCanvas?: HTMLCanvasElement;
+  /** 本次拖拽是否已经拍过快照；不能拿 gestureSnap 是否存在判断，上一轮手势会留下它。 */
+  private dragCaptured = false;
+  /** 拖拽的 pointermove 可能一帧来好几次；合并到一帧只画一次标签/摆一次层。 */
+  private dragRaf: number | null = null;
   /** 道路空间索引：styleKey → 网格 → 特征。缺了它每次重绘要全量扫 3.4 万条路。 */
   private roadCells = new Map<string, Map<string, RoadFeature[]>>();
   /** 小地图当前缩放（px/m），随车速平滑变化。 */
@@ -322,6 +376,8 @@ export class MapRenderer {
     this.geo = geo;
     const b = geo.bounds;
     this.frame = { minX: b.minX, maxX: b.maxX, minZ: b.minZ, maxZ: b.maxZ };
+    this.focusFrame = { minX: b.minX, maxX: b.maxX, minZ: b.minZ, maxZ: b.maxZ };
+    this.fullFrame = { minX: b.minX, maxX: b.maxX, minZ: b.minZ, maxZ: b.maxZ };
     this.build();
   }
 
@@ -420,12 +476,21 @@ export class MapRenderer {
   private build() {
     const w = this.geo.world;
 
-    // 视野框优先使用真实行政区边界，保证鼎湖最东端、最北端一定在画面内。
+    // 大地图默认取景：端州 + 鼎湖。其余两个区县仍可通过拖拽/缩小访问，
+    // 但首屏不再把 70×100km 的全域压成一条细带。
+    const focus = new Set(['端州区', '鼎湖区']);
     let dMinX = Infinity;
     let dMaxX = -Infinity;
     let dMinZ = Infinity;
     let dMaxZ = -Infinity;
+    let centerX = 0;
+    let centerZ = 0;
+    let centerN = 0;
     for (const d of w.districts ?? []) {
+      if (!focus.has(d.name)) continue;
+      centerX += d.center[0];
+      centerZ += d.center[1];
+      centerN++;
       for (const ring of d.rings) {
         for (const p of ring) {
           dMinX = Math.min(dMinX, p[0]);
@@ -436,13 +501,41 @@ export class MapRenderer {
       }
     }
     if (Number.isFinite(dMinX)) {
-      this.frame = {
-        minX: dMinX - 700,
-        maxX: dMaxX + 700,
-        minZ: dMinZ - 700,
-        maxZ: dMaxZ + 700,
+      // 行政区多边形南北拉得很长（鼎湖一直伸到鼎湖山北麓），按它取景会把
+      // 四会/高要整片带进首屏。取两区行政范围的宽度，纵向以两区中心点的
+      // 中点收口，默认画面就是端州 + 鼎湖两片城区，而不是 70km 全域。
+      const fw = dMaxX - dMinX + 1400;
+      const fh = Math.min(dMaxZ - dMinZ + 1400, fw / 1.62);
+      const cx = centerN ? centerX / centerN : (dMinX + dMaxX) / 2;
+      const cz = centerN ? centerZ / centerN : (dMinZ + dMaxZ) / 2;
+      this.focusFrame = {
+        minX: cx - fw / 2,
+        maxX: cx + fw / 2,
+        minZ: cz - fh / 2,
+        maxZ: cz + fh / 2,
       };
+    } else {
+      // 行政区数据缺失时退回全域，至少还能看到完整路网。
+      for (const d of w.districts ?? []) {
+        for (const ring of d.rings) {
+          for (const p of ring) {
+            dMinX = Math.min(dMinX, p[0]);
+            dMaxX = Math.max(dMaxX, p[0]);
+            dMinZ = Math.min(dMinZ, p[1]);
+            dMaxZ = Math.max(dMaxZ, p[1]);
+          }
+        }
+      }
+      if (Number.isFinite(dMinX)) {
+        this.focusFrame = {
+          minX: dMinX - 700,
+          maxX: dMaxX + 700,
+          minZ: dMinZ - 700,
+          maxZ: dMaxZ + 700,
+        };
+      }
     }
+    this.frame = { ...this.fullFrame };
 
     for (const a of w.land ?? []) {
       const b = this.makeBounds(a.p);
@@ -509,27 +602,28 @@ export class MapRenderer {
     return PALETTES[this.theme];
   }
 
-  private containView(W: number, H: number, pad: { l: number; r: number; t: number; b: number }): View {
-    const fw = this.frame.maxX - this.frame.minX;
-    const fh = this.frame.maxZ - this.frame.minZ;
+  private containView(W: number, H: number, pad: { l: number; r: number; t: number; b: number }, frame = this.frame): View {
+    const fw = frame.maxX - frame.minX;
+    const fh = frame.maxZ - frame.minZ;
     const aw = Math.max(60, W - pad.l - pad.r);
     const ah = Math.max(60, H - pad.t - pad.b);
     const k = Math.min(aw / fw, ah / fh);
     return {
       k,
-      x: pad.l + (aw - fw * k) / 2,
-      y: pad.t + (ah - fh * k) / 2,
+      x: pad.l - (frame.minX - this.frame.minX) * k + (aw - fw * k) / 2,
+      y: pad.t - (frame.minZ - this.frame.minZ) * k + (ah - fh * k) / 2,
     };
   }
 
-  private prepare(canvas: HTMLCanvasElement) {
+  private prepare(canvas: HTMLCanvasElement, quality = 1) {
     const rect = canvas.getBoundingClientRect();
     const W = Math.max(1, Math.round(rect.width));
     const H = Math.max(1, Math.round(rect.height));
-    // 大地图是矢量绘制，1.5× 已经足够锐利；再往上只是白烧 2 倍的 canvas 填充成本。
-    const dpr = Math.min(canvas.id === 'minimap' ? 2 : 1.5, window.devicePixelRatio || 1);
-    const bw = Math.floor(W * dpr);
-    const bh = Math.floor(H * dpr);
+    // 大地图 1.5× 已经足够锐利；手势期间不再重绘底图，只做 CSS transform，
+    // quality 只用于非手势的降采样兜底（例如世界层预渲染）。
+    const dpr = Math.min(canvas.id === 'minimap' ? 2 : 1.5, window.devicePixelRatio || 1) * clamp(quality, 0.25, 1);
+    const bw = Math.max(1, Math.floor(W * dpr));
+    const bh = Math.max(1, Math.floor(H * dpr));
     if (canvas.width !== bw || canvas.height !== bh) {
       canvas.width = bw;
       canvas.height = bh;
@@ -537,6 +631,343 @@ export class MapRenderer {
     const ctx = canvas.getContext('2d')!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     return { ctx, W, H };
+  }
+
+  /** 画布的 CSS 尺寸与固定渲染倍率（手势预览不随 quality 改 backing store）。 */
+  private surfaceMetrics(canvas: HTMLCanvasElement) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      W: Math.max(1, Math.round(rect.width)),
+      H: Math.max(1, Math.round(rect.height)),
+      dpr: Math.min(canvas.id === 'minimap' ? 2 : 1.5, window.devicePixelRatio || 1),
+    };
+  }
+
+  /** 预览层：一张与底图同尺寸的 canvas，手势期间只改它的 CSS transform。 */
+  private previewLayer(kind: 'big' | 'pause') {
+    const base = kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (!base) return null;
+    let layer = this.previewLayers[kind];
+    if (!layer) {
+      layer = document.createElement('canvas');
+      layer.className = 'map-preview-layer';
+      layer.setAttribute('aria-hidden', 'true');
+      base.parentElement?.insertBefore(layer, base.nextSibling);
+      this.previewLayers[kind] = layer;
+    }
+    return layer;
+  }
+
+  /** 全质量底图落盘后，顺手把预览层也填好并隐藏：第一格滚轮只需 display:block，不再新建纹理。 */
+  private primePreview(kind: 'big' | 'pause') {
+    const base = kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (!base) return;
+    const layer = this.previewLayer(kind);
+    if (!layer) return;
+    if (layer.width !== base.width || layer.height !== base.height) {
+      layer.width = base.width;
+      layer.height = base.height;
+    }
+    const lctx = layer.getContext('2d');
+    if (!lctx) return;
+    lctx.setTransform(1, 0, 0, 1, 0, 0);
+    lctx.clearRect(0, 0, layer.width, layer.height);
+    lctx.drawImage(base, 0, 0);
+    layer.style.transform = '';
+    layer.style.display = 'none';
+    this.previewReady[kind] = true;
+  }
+
+  /** 世界层：整幅低分辨率地图，按当前 view 做 CSS transform，给缩小时的预览层补边。 */
+  private worldLayer(kind: 'big' | 'pause') {
+    const base = kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (!base || !this.worldBase) return null;
+    let layer = this.worldLayers[kind];
+    if (!layer) {
+      layer = document.createElement('canvas');
+      layer.className = 'map-world-layer';
+      layer.setAttribute('aria-hidden', 'true');
+      layer.width = this.worldBase.canvas.width;
+      layer.height = this.worldBase.canvas.height;
+      layer.style.width = `${this.worldBase.cssW}px`;
+      layer.style.height = `${this.worldBase.cssH}px`;
+      const lctx = layer.getContext('2d');
+      lctx?.drawImage(this.worldBase.canvas, 0, 0);
+      base.parentElement?.insertBefore(layer, base);
+      this.worldLayers[kind] = layer;
+    }
+    return layer;
+  }
+
+  /**
+   * 手势开始：把底图复制到预览层，底图本体清空当作事件接收面。
+   * 之后每一帧只改两个 canvas 的 CSS transform，主线程不再碰 3 万条路。
+   */
+  private captureGestureSnap(kind: 'big' | 'pause') {
+    const base = kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (!base) return null;
+    const view = kind === 'big' ? this.bigView : this.pauseView;
+    const { W, H } = this.surfaceMetrics(base);
+    // 如果上一段缩放动画还没停（预览层可见），先把预览层按当前 view 压回底图，
+    // 否则下面复制到的是一张被清空的透明底图。
+    const oldSnap = this.gestureSnap[kind];
+    const oldLayer = this.previewLayers[kind];
+    if (oldSnap && oldLayer && oldLayer.style.display !== 'none') {
+      const dpr = this.surfaceMetrics(base).dpr;
+      if (base.width !== Math.floor(W * dpr) || base.height !== Math.floor(H * dpr)) {
+        base.width = Math.floor(W * dpr);
+        base.height = Math.floor(H * dpr);
+      }
+      const bctx = base.getContext('2d');
+      if (bctx) {
+        const s = view.k / oldSnap.view.k;
+        const tx = view.x - s * oldSnap.view.x;
+        const ty = view.y - s * oldSnap.view.y;
+        bctx.setTransform(1, 0, 0, 1, 0, 0);
+        bctx.clearRect(0, 0, base.width, base.height);
+        bctx.setTransform(dpr * s, 0, 0, dpr * s, dpr * tx, dpr * ty);
+        bctx.imageSmoothingEnabled = true;
+        bctx.imageSmoothingQuality = 'high';
+        bctx.drawImage(oldLayer, 0, 0, oldSnap.cssW, oldSnap.cssH);
+        this.previewReady[kind] = false;
+      }
+    }
+    const layer = this.previewLayer(kind);
+    if (!layer) return null;
+    if (!this.previewReady[kind]) {
+      if (layer.width !== base.width || layer.height !== base.height) {
+        layer.width = base.width;
+        layer.height = base.height;
+      }
+      const lctx = layer.getContext('2d');
+      if (!lctx) return null;
+      lctx.setTransform(1, 0, 0, 1, 0, 0);
+      lctx.clearRect(0, 0, layer.width, layer.height);
+      lctx.drawImage(base, 0, 0);
+    }
+    layer.style.display = 'block';
+    layer.style.transform = '';
+    this.previewReady[kind] = true;
+    this.gestureSnap[kind] = { view: { k: view.k, x: view.x, y: view.y }, cssW: W, cssH: H };
+
+    this.worldLayer(kind);
+    this.applyLayer(kind, view);
+    // 底图清空后，缩小时露出的部分是下面的世界层，而不是旧画面/纯黑边。
+    // 世界层还没建好（打开地图后立刻滚轮）时不要清空底图：宁可让旧画面垫在
+    // 预览层下面，也不能让缩小的一瞬间露出父级背景。
+    if (this.worldLayers[kind]) {
+      const bctx = base.getContext('2d');
+      if (bctx) {
+        bctx.setTransform(1, 0, 0, 1, 0, 0);
+        bctx.clearRect(0, 0, base.width, base.height);
+      }
+    }
+    return this.gestureSnap[kind];
+  }
+
+  /** 用一个 view 去摆位预览层和世界层：x' = s·x + (view.x − s·snap.x)。 */
+  private applyLayer(kind: 'big' | 'pause', view: View) {
+    const snap = this.gestureSnap[kind];
+    const layer = this.previewLayers[kind];
+    if (snap && layer) {
+      const s = view.k / snap.view.k;
+      const tx = view.x - s * snap.view.x;
+      const ty = view.y - s * snap.view.y;
+      layer.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+    }
+    if (this.worldBase) {
+      const wl = this.worldLayer(kind);
+      if (wl) {
+        const s = view.k / this.worldBase.view.k;
+        const tx = view.x - s * this.worldBase.view.x;
+        const ty = view.y - s * this.worldBase.view.y;
+        wl.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+      }
+    }
+  }
+
+  /** 手势中的一帧：只更新 CSS transform + 重画标签层。 */
+  private preview(kind: 'big' | 'pause', view: View) {
+    const canvas = kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (!canvas || view.k <= 0) return;
+    if (!this.gestureSnap[kind]) this.captureGestureSnap(kind);
+    this.applyLayer(kind, view);
+    this.viewQuality[kind] = 1;
+    this.drawLabelsLayer(this.labelLayer(canvas, kind), view, this.lastV!);
+  }
+
+  /** 把当前 view 的全质量底图画进离屏画布，用于停手后的淡入。 */
+  private renderSurface(view: View, W: number, H: number, dpr: number) {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(W * dpr));
+    canvas.height = Math.max(1, Math.floor(H * dpr));
+    const ctx = canvas.getContext('2d');
+    if (!ctx || !this.lastV) return null;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.renderWorld(ctx, W, H, view, this.lastV, {
+      labels: false,
+      player: false,
+      chrome: false,
+    });
+    return canvas;
+  }
+
+  /** 把正在淡入的全质量帧压回底图，手势/重置打断淡入时不会闪回旧画面。 */
+  private bakeFade() {
+    const f = this.mapFade;
+    if (!f) return;
+    if (f.raf != null) cancelAnimationFrame(f.raf);
+    const base = f.kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (base) {
+      if (base.width !== f.canvas.width || base.height !== f.canvas.height) {
+        base.width = f.canvas.width;
+        base.height = f.canvas.height;
+      }
+      const bctx = base.getContext('2d');
+      if (bctx) {
+        bctx.setTransform(1, 0, 0, 1, 0, 0);
+        bctx.globalAlpha = 1;
+        bctx.clearRect(0, 0, base.width, base.height);
+        bctx.drawImage(f.canvas, 0, 0);
+      }
+      base.style.transform = '';
+      this.gestureSnap[f.kind] = { view: f.view, cssW: f.cssW, cssH: f.cssH };
+      this.previewReady[f.kind] = false;
+      // 关键：淡入被打断时顶层全质量帧已经压回底图，必须把旧预览层藏掉。
+      // 否则紧接着 captureGestureSnap() 会把这张低分辨率旧快照又盖回底图，
+      // 连续滚轮时会越缩越糊，甚至出现跳帧。
+      const pl = this.previewLayers[f.kind];
+      if (pl) pl.style.display = 'none';
+    }
+    f.canvas.remove();
+    this.mapFade = null;
+  }
+
+  private cancelFade() {
+    this.bakeFade();
+  }
+
+  /**
+   * 缩放/拖拽停手：预览层保持当前 view，全质量帧渲染到顶层 canvas 后 180ms 淡入。
+   * 两者 view 完全相同，所以只有清晰度变化，没有位置/线宽/字号跳变。
+   */
+  private commitView(kind: 'big' | 'pause', view: View) {
+    const canvas = kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (!canvas || !this.lastV) return;
+    if (!this.gestureSnap[kind]) this.captureGestureSnap(kind);
+    this.applyLayer(kind, view);
+    const { W, H, dpr } = this.surfaceMetrics(canvas);
+    const final = this.renderSurface(view, W, H, dpr);
+    if (!final) return;
+    this.cancelFade();
+    final.className = 'map-final-layer';
+    final.setAttribute('aria-hidden', 'true');
+    final.style.opacity = '0';
+    canvas.parentElement?.insertBefore(final, canvas.nextSibling);
+    this.mapFade = {
+      kind,
+      canvas: final,
+      view: { k: view.k, x: view.x, y: view.y },
+      cssW: W,
+      cssH: H,
+      dpr,
+      start: performance.now(),
+      raf: null,
+    };
+    this.drawLabelsLayer(this.labelLayer(canvas, kind), view, this.lastV);
+    const tick = (now: number) => {
+      const f = this.mapFade;
+      if (!f || f.kind !== kind) return;
+      const t = clamp((now - f.start) / 180, 0, 1);
+      const a = t * t * (3 - 2 * t);
+      f.canvas.style.opacity = String(a);
+      if (t < 1) {
+        f.raf = requestAnimationFrame(tick);
+      } else {
+        // 淡入完成：把全质量帧压回底图，撤掉预览层/顶层，回到普通状态。
+        const c = kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+        if (c) {
+          if (c.width !== f.canvas.width || c.height !== f.canvas.height) {
+            c.width = f.canvas.width;
+            c.height = f.canvas.height;
+          }
+          const cctx = c.getContext('2d');
+          if (cctx) {
+            cctx.setTransform(1, 0, 0, 1, 0, 0);
+            cctx.globalAlpha = 1;
+            cctx.clearRect(0, 0, c.width, c.height);
+            cctx.drawImage(f.canvas, 0, 0);
+          }
+          c.style.transform = '';
+          this.gestureSnap[kind] = { view: f.view, cssW: f.cssW, cssH: f.cssH };
+        }
+        f.canvas.remove();
+        if (this.previewLayers[kind]) this.previewLayers[kind]!.style.display = 'none';
+        this.mapFade = null;
+        this.primePreview(kind);
+      }
+    };
+    this.mapFade.raf = requestAnimationFrame(tick);
+  }
+
+  /** 全图兜底图只在空闲时生成一次；失败也不影响主流程。 */
+  private ensureWorldBase() {
+    if (this.worldBase || this.worldBasePending || !this.lastV) return;
+    this.worldBasePending = true;
+    const build = () => {
+      this.worldBasePending = false;
+      // 用户正在缩放/拖拽时绝不在这里画 5MP 全域兜底图：一次要几十毫秒，
+      // 正好落在手势里就是明显的顿挫。等手势结束再补，底图此时会保留旧画面垫底。
+      if (this.zoomState || this.dragging) {
+        this.worldBasePending = true;
+        window.setTimeout(() => {
+          this.worldBasePending = false;
+          this.ensureWorldBase();
+        }, 260);
+        return;
+      }
+      if (this.worldBase || !this.lastV) return;
+      // 世界层四周留 30% 的“地图底色”垫边：缩到全域外接框时边缘也是连续的暗色地表，
+      // 不会在屏幕一侧突然出现一条纯黑竖带。
+      const innerH = 1600;
+      const fw = this.fullFrame.maxX - this.fullFrame.minX;
+      const fh = this.fullFrame.maxZ - this.fullFrame.minZ;
+      const innerW = Math.max(1, Math.round((innerH * fw) / fh));
+      const pad = Math.round(innerH * 0.3);
+      const canvas = document.createElement('canvas');
+      canvas.width = innerW + pad * 2;
+      canvas.height = innerH + pad * 2;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const view = this.containView(canvas.width, canvas.height, { l: pad, r: pad, t: pad, b: pad }, this.fullFrame);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      this.renderWorld(ctx, canvas.width, canvas.height, view, this.lastV, {
+        labels: false,
+        player: false,
+        chrome: false,
+        quick: true,
+      });
+      this.worldBase = { canvas, view, cssW: canvas.width, cssH: canvas.height };
+      // 预先把大地图的世界层挂进 DOM（底图不透明时它藏在后面），手势开始只需改 transform。
+      if (this.bigCanvas) this.worldLayer('big');
+      // 如果此刻正在手势中，立刻按当前 view 摆位。
+      if (this.gestureSnap.big && this.bigCanvas) this.applyLayer('big', this.bigView);
+      if (this.gestureSnap.pause && this.pauseCanvas) this.applyLayer('pause', this.pauseView);
+    };
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+      .requestIdleCallback;
+    if (ric) ric(build, { timeout: 1200 });
+    else window.setTimeout(build, 120);
+  }
+
+  /** 把视图夹在世界外接框内：任一方向都不让地图边缘缩进视口。 */
+  private clampView(view: View, W: number, H: number) {
+    const ww = (this.fullFrame.maxX - this.fullFrame.minX) * view.k;
+    const wh = (this.fullFrame.maxZ - this.fullFrame.minZ) * view.k;
+    const minX = W - ww;
+    const minY = H - wh;
+    view.x = minX <= 0 ? clamp(view.x, minX, 0) : (W - ww) / 2;
+    view.y = minY <= 0 ? clamp(view.y, minY, 0) : (H - wh) / 2;
   }
 
   private visible(b: Bounds, view: View, opts: RenderOptions, pad = 40) {
@@ -590,6 +1021,9 @@ export class MapRenderer {
     // 同一层所有路合成一条 path 再 stroke 一次：
     // 逐条 stroke 时全图要 1.8 万次，单次重绘 ~110ms；合并后降到个位数毫秒。
     // 线宽/dash/颜色本来就按层统一，所以视觉完全一致。
+    // 交互中允许把相邻点抽稀到 1.8px：半分辨率底图本来就看不出 1px 的路形差异，
+    // 但能把 3 万条路的 lineTo 次数砍掉一大截。
+    const minStep = opts.quick ? 1.8 : 0.7;
     ctx.beginPath();
     let any = false;
     for (const f of this.roadCandidates(key, view, opts, 24)) {
@@ -611,9 +1045,9 @@ export class MapRenderer {
           started = true;
           continue;
         }
-        // 屏幕上相邻点不足 0.7px 就丢掉：全图视图下一次重绘原本要 45 万次 lineTo。
+        // 屏幕上相邻点不足 minStep 就丢掉：全图视图下一次重绘原本要 45 万次 lineTo。
         // 末尾点永远保留，否则路会短一截。
-        if (i < p.length - 1 && Math.abs(sx - lx) < 0.7 && Math.abs(sy - ly) < 0.7) continue;
+        if (i < p.length - 1 && Math.abs(sx - lx) < minStep && Math.abs(sy - ly) < minStep) continue;
         ctx.lineTo(sx, sy);
         lx = sx;
         ly = sy;
@@ -658,7 +1092,9 @@ export class MapRenderer {
       if (!this.visible(f.b, view, opts)) continue;
       // 小水塘在屏幕上不足 2.4px 时只是一粒噪点，全图视图下直接跳过（能砍掉大部分 fill）。
       if (tiny(f.b, 2.4)) continue;
-      this.drawPolygon(ctx, f.a.p, view, p.water, p.waterEdge, 0.8);
+      // 全图视图下 5,272 片水各自再描一次边，视觉上看不出、成本却接近翻倍。
+      const edge = view.k >= 0.02 ? p.waterEdge : undefined;
+      this.drawPolygon(ctx, f.a.p, view, p.water, edge, 0.8);
       // 水域关系里的 inner ring 是湖心岛 / 江心洲，不能继续铺水。
       for (const hole of f.a.h ?? []) {
         if (hole.length < 3) continue;
@@ -686,7 +1122,7 @@ export class MapRenderer {
     // 拖动中再降到一档：地形是低频信息，拖动时看不出来。
     const vk = view.k;
     const baseStep = vk < 0.02 ? 12 : vk < 0.08 ? 7 : 4;
-    const step = this.dragging ? Math.min(16, Math.max(8, baseStep * 2)) : baseStep;
+    const step = this.dragging || opts.quick ? Math.min(16, Math.max(8, baseStep * 2)) : baseStep;
     const W = this.viewW;
     const H = this.viewH;
     const gw = Math.max(2, Math.ceil(W / step));
@@ -806,9 +1242,10 @@ export class MapRenderer {
       if (style.dash) {
         this.drawRoadLayer(ctx, key, view, opts, p[style.key], width, style.dash);
       } else {
-        // 全图视图（k<0.012）不画 casing：2km 宽的画面里 1px 的描边看不出来，
+        // 更低比例尺（k<0.02）不画 casing：1px 的描边看不出来，
         // 但它是每层多一次 stroke、全图重绘多 ~12ms 的纯开销。
-        if (style.casing !== false && width > 0.7 && view.k >= 0.012) {
+        // 交互中也不画：casing 是双倍 path 构建，停手后全质量那一帧再补。
+        if (!opts.quick && style.casing !== false && width > 0.7 && view.k >= 0.02) {
           this.drawRoadLayer(ctx, key, view, opts, p.casing, width + clamp(width * 0.55, 0.7, 2.6));
         }
         this.drawRoadLayer(ctx, key, view, opts, p[style.key], width);
@@ -840,7 +1277,9 @@ export class MapRenderer {
 
   private drawLabels(ctx: CanvasRenderingContext2D, view: View, W: number, H: number, v: Vehicle) {
     const p = this.p;
-    const big = view.k > 0.06;
+    // 字号随比例尺连续变化，不要在 0.06 处从 14px 突然跳到 17px；
+    // 连续滚轮时那一跳会被看成“文字突然变大/画面卡了一下”。
+    const fontT = clamp((view.k - 0.032) / 0.04, 0, 1);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
@@ -868,12 +1307,14 @@ export class MapRenderer {
       const py = view.y + (v.z - this.frame.minZ) * view.k;
       let lx = x;
       if (Math.hypot(x - px, y - py) < 96) {
-        lx -= big ? 66 : 54;
-        y -= big ? 52 : 44;
+        lx -= 54 + 12 * fontT;
+        y -= 44 + 8 * fontT;
       }
-      ctx.font = `700 ${big ? 17 : 14}px "Microsoft YaHei", "PingFang SC", sans-serif`;
+      // 图例/操作提示压在画面底部，行政区名落到这一带就干脆不画，避免半截字。
+      if (y > H - 96 || y < 18) continue;
+      ctx.font = `700 ${(14 + 3 * fontT).toFixed(1)}px "Microsoft YaHei", "PingFang SC", sans-serif`;
       const lw = ctx.measureText(d.name).width;
-      if (!reserve(lx, y + 6, lw + 6, big ? 38 : 32)) continue;
+      if (!reserve(lx, y + 6, lw + 6, 32 + 6 * fontT)) continue;
       ctx.lineWidth = 3;
       ctx.strokeStyle = p.halo;
       ctx.strokeText(d.name, lx, y);
@@ -886,12 +1327,12 @@ export class MapRenderer {
         '四会市': 'SIHUI',
       };
       const en = EN[d.name] || '';
-      ctx.font = `600 ${big ? 8 : 7}px Bahnschrift, "Arial Narrow", sans-serif`;
+      ctx.font = `600 ${(7 + 1 * fontT).toFixed(1)}px Bahnschrift, "Arial Narrow", sans-serif`;
       ctx.lineWidth = 2;
       ctx.strokeStyle = p.halo;
-      ctx.strokeText(en, lx, y + (big ? 17 : 14));
+      ctx.strokeText(en, lx, y + (14 + 3 * fontT));
       ctx.fillStyle = p.labelSub;
-      ctx.fillText(en, lx, y + (big ? 17 : 14));
+      ctx.fillText(en, lx, y + (14 + 3 * fontT));
     }
 
     const marks: [string, number, number, boolean][] = [
@@ -905,17 +1346,19 @@ export class MapRenderer {
       ['贞山', 112.70, 23.305, true],
       ['西江', 112.47, 23.025, true],
     ];
-    ctx.font = `600 ${big ? 11 : 10}px "Microsoft YaHei", sans-serif`;
+    ctx.font = `600 ${(10 + 1 * fontT).toFixed(1)}px "Microsoft YaHei", sans-serif`;
     for (const [name, lon, lat, isNature] of marks) {
       const [wx, wz] = projectLonLat(lon, lat);
       const x = view.x + (wx - this.frame.minX) * view.k;
       const y = view.y + (wz - this.frame.minZ) * view.k;
-      if (x < -40 || y < -30 || x > W + 40 || y > H + 30) continue;
-      const ty = y - (big ? 11 : 9);
+      // 顶部/底部留出“标注点 + 文字 + 英文副名”的整段高度，否则鼎湖山这种贴边的
+      // 地名会被画成半截；底部还要避开图例和提示条。
+      if (x < -40 || x > W + 40 || y < 28 + 4 * fontT || y > H - 52) continue;
+      const ty = y - (9 + 2 * fontT);
       const tw = ctx.measureText(name).width;
       if (!reserve(x, ty, tw + 4, 14)) continue;
       ctx.beginPath();
-      ctx.arc(x, y, big ? 3 : 2.4, 0, Math.PI * 2);
+      ctx.arc(x, y, 2.4 + 0.6 * fontT, 0, Math.PI * 2);
       ctx.fillStyle = isNature ? p.park : p.labelSub;
       ctx.fill();
       ctx.strokeStyle = p.halo;
@@ -929,14 +1372,16 @@ export class MapRenderer {
     }
 
     const majorIslands = new Set(['砚洲岛', '琴沙岛', '沙洲岛', '老鸦洲']);
-    const showAllIslands = view.k >= 0.04;
+    // 星湖里的小岛（桃花岛/罗汉岛/灵芝岛/月岛…）在中比例尺会一次性冒出十几个名字，
+    // 正好挤在端州城区上方，像撒了芝麻，也把七星岩主标签压掉。这里只保留江心大岛，
+    // 小岛名留给更高倍数的专用图层，不再随大地图缩放批量出现。
     const islandSeen = new Set<string>();
     let islandCount = 0;
-    ctx.font = `600 ${big ? 10 : 9}px "Microsoft YaHei", sans-serif`;
+    ctx.font = `600 ${(9 + 1 * fontT).toFixed(1)}px "Microsoft YaHei", sans-serif`;
     for (const l of this.islandLabels) {
       if (islandCount >= 14) break;
       if (islandSeen.has(l.name)) continue;
-      if (!showAllIslands && !majorIslands.has(l.name)) continue;
+      if (!majorIslands.has(l.name)) continue;
       const x = view.x + (l.x - this.frame.minX) * view.k;
       const y = view.y + (l.z - this.frame.minZ) * view.k;
       if (x < 16 || y < 16 || x > W - 16 || y > H - 16) continue;
@@ -951,10 +1396,14 @@ export class MapRenderer {
       ctx.fillText(l.name, x, y);
     }
 
-    if (view.k < 0.068) return;
+    if (view.k < 0.052) return;
+    // 路名不要在一帧里整批冒出来：0.052→0.068 之间逐渐加深，
+    // 连续放大时是淡入而不是“突然多出一堆字”。
+    const roadAlpha = clamp((view.k - 0.052) / 0.016, 0, 1);
+    ctx.globalAlpha = roadAlpha;
     const used = new Set<string>();
     let count = 0;
-    ctx.font = `600 ${big ? 10.5 : 9.5}px "Microsoft YaHei", sans-serif`;
+    ctx.font = `600 ${(9.5 + 1 * fontT).toFixed(1)}px "Microsoft YaHei", sans-serif`;
     for (const l of this.roadLabels) {
       if (count >= 26) break;
       if (used.has(l.name)) continue;
@@ -976,6 +1425,7 @@ export class MapRenderer {
       ctx.fillText(l.name, 0, -4);
       ctx.restore();
     }
+    ctx.globalAlpha = 1;
   }
 
   private drawPlayer(ctx: CanvasRenderingContext2D, view: View, v: Vehicle) {
@@ -1077,7 +1527,7 @@ export class MapRenderer {
     }
     this.drawTerrain(ctx, view, opts);
     this.drawRail(ctx, view, opts);
-    this.drawBuildings(ctx, view, opts);
+    if (!opts.quick) this.drawBuildings(ctx, view, opts);
     this.drawRoads(ctx, view, opts);
     this.drawBoundaries(ctx, view);
     if (opts.labels !== false) this.drawLabels(ctx, view, W, H, v);
@@ -1098,19 +1548,28 @@ export class MapRenderer {
         e.preventDefault();
         const view = kind === 'big' ? this.bigView : this.pauseView;
         if (!view.k) return;
-        const r = canvas.getBoundingClientRect();
-        const x = e.clientX - r.left;
-        const y = e.clientY - r.top;
-        const k = clamp(view.k * Math.exp(-e.deltaY * 0.00135), 0.006, 1.3);
-        view.x = x - (x - view.x) * (k / view.k);
-        view.y = y - (y - view.y) * (k / view.k);
-        view.k = k;
-        this.redraw(kind);
+        // deltaMode 1=行、2=页（Firefox/部分鼠标驱动），统一折算成像素；
+        // 再夹到 ±600，避免某些驱动一次甩出几千像素把视图直接顶到边界。
+        let dy = e.deltaY;
+        if (e.deltaMode === 1) dy *= 16;
+        else if (e.deltaMode === 2) dy *= canvas.clientHeight;
+        dy = clamp(dy, -600, 600);
+        // 0.0011：一格 120 约 14%，再交给 rAF 插值，滚轮不会一档一跳。
+        this.zoomTo(kind, e.offsetX, e.offsetY, Math.exp(-dy * 0.0011));
       },
       { passive: false }
     );
     canvas.addEventListener('pointerdown', (e) => {
+      if (this.dragRaf != null) {
+        cancelAnimationFrame(this.dragRaf);
+        this.dragRaf = null;
+      }
+      // 不在 pointerdown 就拍快照：单击选点不应该产生一张常驻的预览层。
+      // 也不在这里 cancelZoom/cancelFade：单击时让缩放继续收敛，否则点一下
+      // 会把视图冻结在中间帧，预览层一直盖着，看起来就是“点了之后地图糊住”。
+      // 真正开始拖动的第一帧再停缩放、拍快照。
       this.dragging = true;
+      this.dragCaptured = false;
       this.dragMoved = false;
       this.dragX = e.clientX;
       this.dragY = e.clientY;
@@ -1121,17 +1580,61 @@ export class MapRenderer {
     canvas.addEventListener('pointermove', (e) => {
       if (!this.dragging || this.dragCanvas !== canvas) return;
       const view = kind === 'big' ? this.bigView : this.pauseView;
-      view.x += e.clientX - this.dragX;
-      view.y += e.clientY - this.dragY;
-      if (Math.abs(e.clientX - this.dragX) + Math.abs(e.clientY - this.dragY) > 3) this.dragMoved = true;
+      const dx = e.clientX - this.dragX;
+      const dy = e.clientY - this.dragY;
+      // 先过 3px 阈值再拍快照。单击选点时手指/鼠标常带 1~2px 抖动，
+      // 若第一帧就 capture，会留下一张常驻预览层并把底图清空，下一次缩放只能
+      // 从这张（已经模糊的）快照继续，看起来就是“点一下之后地图变糊/拖不动”。
+      if (!this.dragMoved) {
+        if (Math.abs(dx) + Math.abs(dy) <= 3) return;
+        this.dragMoved = true;
+      }
+      // 每轮拖拽第一次真正移动时无条件重拍快照，不能复用上一轮留下的 gestureSnap。
+      if (!this.dragCaptured) {
+        // 拖拽优先于还没收敛的缩放/淡入：先停掉动画并把手势帧压回底图，
+        // 再以当前画面为起点拍快照，避免预览层和底图来自两个不同 view。
+        if (this.zoomState) this.cancelZoom();
+        this.cancelFade();
+        this.captureGestureSnap(kind);
+        this.dragCaptured = true;
+      }
+      view.x += dx;
+      view.y += dy;
+      this.clampView(view, canvas.clientWidth, canvas.clientHeight);
+      if (this.zoomState && this.zoomState.kind === kind) {
+        this.zoomState.target.x = view.x;
+        this.zoomState.target.y = view.y;
+      }
       this.dragX = e.clientX;
       this.dragY = e.clientY;
-      this.redraw(kind);
+      // 拖拽只平移快照，不重绘矢量；标签层单独重画，字号和线宽都不变。
+      // pointermove 可能一帧触发多次，合并到 rAF：一帧只摆一次层、画一次标签。
+      if (this.dragRaf == null) {
+        this.dragRaf = requestAnimationFrame(() => {
+          this.dragRaf = null;
+          if (!this.dragging || this.dragCanvas !== canvas) return;
+          this.preview(kind, view);
+        });
+      }
     });
     const end = (e: PointerEvent) => {
+      const moved = this.dragMoved;
+      const view = kind === 'big' ? this.bigView : this.pauseView;
       this.dragging = false;
+      this.dragCaptured = false;
       this.dragCanvas = undefined;
+      if (this.dragRaf != null) {
+        cancelAnimationFrame(this.dragRaf);
+        this.dragRaf = null;
+      }
+      // 快速拖拽可能所有 pointermove 都发生在同一帧里：rAF 还没跑，
+      // pointerup 就把它取消了，屏幕会一直停在拖动前的位置，松手后才整块跳过去。
+      // 抬起时同步补一帧预览（<1ms），保证最后一段位移真的被画出来。
+      if (moved) this.preview(kind, view);
       canvas.style.cursor = this.pickEnabled && kind === 'big' ? 'crosshair' : 'grab';
+      if (moved) {
+        this.commitView(kind, view);
+      }
       try {
         canvas.releasePointerCapture(e.pointerId);
       } catch {
@@ -1149,49 +1652,128 @@ export class MapRenderer {
       if (this.pickEnabled && kind === 'big') return;
       const view = kind === 'big' ? this.bigView : this.pauseView;
       if (!view.k) return;
-      const r = canvas.getBoundingClientRect();
-      const x = e.clientX - r.left;
-      const y = e.clientY - r.top;
-      const k = clamp(view.k * 1.8, 0.006, 1.3);
-      view.x = x - (x - view.x) * (k / view.k);
-      view.y = y - (y - view.y) * (k / view.k);
-      view.k = k;
-      this.redraw(kind);
+      this.zoomTo(kind, e.offsetX, e.offsetY, 1.8);
     });
   }
 
-  private redrawTick: number | null = null;
-  private pendingKind: 'big' | 'pause' | null = null;
+  /**
+   * 滚轮/双击/按钮的缩放入口。
+   * 只更新 target，实际 view 由 rAF 指数插值追上去；这样滚轮不会一档一跳。
+   */
+  private zoomTo(kind: 'big' | 'pause', ax: number, ay: number, factor: number) {
+    const view = kind === 'big' ? this.bigView : this.pauseView;
+    const canvas = kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (!view.k || !canvas) return;
+    const worldW = this.fullFrame.maxX - this.fullFrame.minX;
+    const worldH = this.fullFrame.maxZ - this.fullFrame.minZ;
+    // 最小缩放保证全域在横/纵至少一个方向仍铺满视口，缩小不会露出世界外的空白垫边。
+    const minK = Math.max(canvas.clientWidth / worldW, canvas.clientHeight / worldH);
+    let st = this.zoomState;
+    if (st && st.kind !== kind) {
+      this.cancelZoom();
+      st = null;
+    }
+    if (!st || st.kind !== kind) {
+      this.cancelFade();
+      // 第一格滚轮先把当前全质量底图拍成快照；之后整个手势都只变换这张位图。
+      this.captureGestureSnap(kind);
+      st = {
+        kind,
+        target: { k: view.k, x: view.x, y: view.y },
+        raf: null,
+        settle: null,
+        last: performance.now(),
+      };
+      this.zoomState = st;
+    }
+    const t = st.target;
+    const nk = clamp(t.k * factor, minK, 1.3);
+    t.x = ax - (ax - t.x) * (nk / t.k);
+    t.y = ay - (ay - t.y) * (nk / t.k);
+    t.k = nk;
+    if (st.settle != null) window.clearTimeout(st.settle);
+    st.settle = window.setTimeout(() => this.settleZoom(), 420);
+    if (st.raf == null) {
+      st.last = performance.now();
+      st.raf = requestAnimationFrame((now) => this.stepZoom(now));
+    }
+  }
 
-  /** 合并同一帧内的多次重绘请求：拖动时 pointermove 会高频触发，直接重绘会卡死主线程。 */
-  private redraw(kind: 'big' | 'pause') {
-    this.pendingKind = kind;
-    if (this.redrawTick != null) return;
-    this.redrawTick = requestAnimationFrame(() => {
-      this.redrawTick = null;
-      const k = this.pendingKind;
-      this.pendingKind = null;
-      if (k === 'big' && this.bigCanvas && this.lastV) this.drawBig(this.bigCanvas, this.lastV, false);
-      if (k === 'pause' && this.pauseCanvas && this.lastV) this.drawPause(this.pauseCanvas, this.lastV, false);
-    });
+  private stepZoom(now: number) {
+    const st = this.zoomState;
+    if (!st) return;
+    st.raf = null;
+    const view = st.kind === 'big' ? this.bigView : this.pauseView;
+    const canvas = st.kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (!view.k || !canvas) {
+      this.zoomState = null;
+      return;
+    }
+    const dt = clamp(now - st.last, 0, 64);
+    st.last = now;
+    // 55ms 时间常数：约 3 帧跟上 95%，既有惯性又不拖泥带水。
+    const a = 1 - Math.exp(-dt / 55);
+    view.k += (st.target.k - view.k) * a;
+    view.x += (st.target.x - view.x) * a;
+    view.y += (st.target.y - view.y) * a;
+    this.clampView(view, canvas.clientWidth, canvas.clientHeight);
+    this.clampView(st.target, canvas.clientWidth, canvas.clientHeight);
+    const close =
+      Math.abs(st.target.k - view.k) <= st.target.k * 0.0015 &&
+      Math.abs(st.target.x - view.x) <= 0.6 &&
+      Math.abs(st.target.y - view.y) <= 0.6;
+    if (close) {
+      view.k = st.target.k;
+      view.x = st.target.x;
+      view.y = st.target.y;
+    }
+    // 手势帧只变换快照位图：与地图数据量无关，滚轮/拖拽不再触发 4 万条路的矢量重绘。
+    // 快照本身来自上一帧全质量底图，所以 casing、建筑、地形细节都不会在手势中消失。
+    this.preview(st.kind, view);
+    if (!close) st.raf = requestAnimationFrame((t) => this.stepZoom(t));
+  }
+
+  /** 停手 420ms 后把 view 固定到 target，并用全分辨率补一帧。
+   *  180ms 太短：连续滚轮/触控板惯性还没结束就开始烘焙，下一格又打断淡入，
+   *  看起来就是“一格一格跳、并且越缩越糊”。 */
+  private settleZoom() {
+    const st = this.zoomState;
+    if (!st) return;
+    if (st.settle != null) {
+      window.clearTimeout(st.settle);
+      st.settle = null;
+    }
+    if (st.raf != null) {
+      cancelAnimationFrame(st.raf);
+      st.raf = null;
+    }
+    const view = st.kind === 'big' ? this.bigView : this.pauseView;
+    view.k = st.target.k;
+    view.x = st.target.x;
+    view.y = st.target.y;
+    this.zoomState = null;
+    const canvas = st.kind === 'big' ? this.bigCanvas : this.pauseCanvas;
+    if (canvas) canvas.style.transform = '';
+    this.commitView(st.kind, view);
+  }
+
+  private cancelZoom() {
+    const st = this.zoomState;
+    if (!st) return;
+    if (st.settle != null) window.clearTimeout(st.settle);
+    if (st.raf != null) cancelAnimationFrame(st.raf);
+    this.zoomState = null;
   }
 
   refresh() {
+    this.cancelZoom();
     if (this.bigCanvas && this.lastV) this.drawBig(this.bigCanvas, this.lastV, false);
     if (this.pauseCanvas && this.lastV) this.drawPause(this.pauseCanvas, this.lastV, false);
   }
 
   zoomBy(f: number) {
     if (!this.bigCanvas || !this.bigView.k) return;
-    const r = this.bigCanvas.getBoundingClientRect();
-    const view = this.bigView;
-    const x = r.width / 2;
-    const y = r.height / 2;
-    const k = clamp(view.k * f, 0.006, 1.3);
-    view.x = x - (x - view.x) * (k / view.k);
-    view.y = y - (y - view.y) * (k / view.k);
-    view.k = k;
-    this.redraw('big');
+    this.zoomTo('big', this.bigCanvas.clientWidth / 2, this.bigCanvas.clientHeight / 2, f);
   }
 
   zoomPauseBy(f: number) {
@@ -1199,21 +1781,18 @@ export class MapRenderer {
     const r = this.pauseCanvas.getBoundingClientRect();
     const shell = document.querySelector('.pause-shell') as HTMLElement | null;
     const left = shell && window.innerWidth > 860 ? shell.getBoundingClientRect().right - r.left : 0;
-    const view = this.pauseView;
-    const x = left + (r.width - left) / 2;
-    const y = r.height / 2;
-    const k = clamp(view.k * f, 0.006, 1.3);
-    view.x = x - (x - view.x) * (k / view.k);
-    view.y = y - (y - view.y) * (k / view.k);
-    view.k = k;
-    this.redraw('pause');
+    this.zoomTo('pause', left + (this.pauseCanvas.clientWidth - left) / 2, this.pauseCanvas.clientHeight / 2, f);
   }
 
   resetView() {
+    this.cancelZoom();
+    this.cancelFade();
     this.bigView.k = 0;
   }
 
   resetPauseView() {
+    this.cancelZoom();
+    this.cancelFade();
     this.pauseView.k = 0;
   }
 
@@ -1232,28 +1811,87 @@ export class MapRenderer {
     if (this.bigCanvas) this.bigCanvas.style.cursor = on ? 'crosshair' : 'grab';
   }
 
-  drawBig(canvas: HTMLCanvasElement, v: Vehicle, reset = false) {
+  /**
+   * 标签层：底图缩放时只对底图做 CSS transform，标签仍按屏幕尺寸重画。
+   * 否则整张 canvas 一起放大，地名会跟着变成巨字，停手后突然缩回去。
+   */
+  private labelLayer(canvas: HTMLCanvasElement, kind: 'big' | 'pause') {
+    let layer = kind === 'big' ? this.bigLabels : this.pauseLabels;
+    if (!layer) {
+      layer = document.createElement('canvas');
+      layer.className = 'map-label-layer';
+      layer.setAttribute('aria-hidden', 'true');
+      if (kind === 'big') this.bigLabels = layer;
+      else this.pauseLabels = layer;
+    }
+    const parent = canvas.parentElement;
+    if (parent && layer.parentElement !== parent) parent.insertBefore(layer, canvas.nextSibling);
+    return layer;
+  }
+
+  private drawLabelsLayer(layer: HTMLCanvasElement, view: View, v: Vehicle) {
+    const rect = layer.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    const { ctx, W, H } = this.prepare(layer, 1);
+    ctx.clearRect(0, 0, W, H);
+    this.viewW = W;
+    this.viewH = H;
+    this.drawLabels(ctx, view, W, H, v);
+    this.drawPlayer(ctx, view, v);
+    this.drawScale(ctx, W, H, view);
+    this.drawCompass(ctx, W, H);
+  }
+
+  drawBig(canvas: HTMLCanvasElement, v: Vehicle, reset = false, quality = 1) {
     this.attach(canvas, 'big');
     this.bigCanvas = canvas;
     this.lastV = v;
+    if (reset) {
+      this.cancelZoom();
+      this.cancelFade();
+    }
+    canvas.style.transform = '';
+    this.viewQuality.big = quality;
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) return;
-    const { ctx, W, H } = this.prepare(canvas);
+    const { ctx, W, H } = this.prepare(canvas, quality);
     const key = `${W}x${H}`;
     if (reset || !this.bigView.k || this.bigSize !== key) {
-      this.bigView = this.containView(W, H, { l: 28, r: 28, t: 28, b: 54 });
+      this.bigView = this.containView(W, H, { l: 28, r: 28, t: 28, b: 54 }, this.focusFrame);
+      this.clampView(this.bigView, W, H);
       this.bigSize = key;
     }
-    this.renderWorld(ctx, W, H, this.bigView, v, { labels: true, player: true, chrome: true });
+    if (quality < 0.999) {
+      this.preview('big', this.bigView);
+      return;
+    }
+    this.cancelFade();
+    this.renderWorld(ctx, W, H, this.bigView, v, {
+      labels: false,
+      player: false,
+      chrome: false,
+    });
+    this.drawLabelsLayer(this.labelLayer(canvas, 'big'), this.bigView, v);
+    if (this.previewLayers.big) this.previewLayers.big.style.display = 'none';
+    this.gestureSnap.big = null;
+    this.primePreview('big');
+    this.viewQuality.big = 1;
+    this.ensureWorldBase();
   }
 
-  drawPause(canvas: HTMLCanvasElement, v: Vehicle, reset = false) {
+  drawPause(canvas: HTMLCanvasElement, v: Vehicle, reset = false, quality = 1) {
     this.attach(canvas, 'pause');
     this.pauseCanvas = canvas;
     this.lastV = v;
+    if (reset) {
+      this.cancelZoom();
+      this.cancelFade();
+    }
+    canvas.style.transform = '';
+    this.viewQuality.pause = quality;
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) return;
-    const { ctx, W, H } = this.prepare(canvas);
+    const { ctx, W, H } = this.prepare(canvas, quality);
     const key = `${W}x${H}`;
     const shell = document.querySelector('.pause-shell') as HTMLElement | null;
     let left = 0;
@@ -1263,10 +1901,27 @@ export class MapRenderer {
       left = Math.max(0, sr.right - cr.left);
     }
     if (reset || !this.pauseView.k || this.pauseSize !== key) {
-      this.pauseView = this.containView(W, H, { l: left + 22, r: 22, t: 46, b: 58 });
+      this.pauseView = this.containView(W, H, { l: left + 22, r: 22, t: 46, b: 58 }, this.focusFrame);
+      this.clampView(this.pauseView, W, H);
       this.pauseSize = key;
     }
-    this.renderWorld(ctx, W, H, this.pauseView, v, { labels: true, player: true, chrome: true });
+    if (quality < 0.999) {
+      this.preview('pause', this.pauseView);
+      return;
+    }
+    this.cancelFade();
+    this.renderWorld(ctx, W, H, this.pauseView, v, {
+      labels: false,
+      player: false,
+      chrome: false,
+    });
+    this.drawLabelsLayer(this.labelLayer(canvas, 'pause'), this.pauseView, v);
+    if (this.previewLayers.pause) this.previewLayers.pause.style.display = 'none';
+    this.gestureSnap.pause = null;
+    this.primePreview('pause');
+    if (this.worldBase) this.worldLayer('pause');
+    this.viewQuality.pause = 1;
+    this.ensureWorldBase();
   }
 
   /**

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>road2 · 拓扑绘制质检图</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #0d0e10;
+        color: #d7d7d2;
+        font-family: ui-monospace, "SF Mono", Consolas, monospace;
+      }
+      #c {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+      #hud {
+        position: fixed;
+        left: 18px;
+        top: 14px;
+        font-size: 11px;
+        letter-spacing: 0.06em;
+        color: rgba(220, 220, 212, 0.72);
+        pointer-events: none;
+      }
+      #info {
+        position: fixed;
+        left: 18px;
+        top: 32px;
+        font-size: 10px;
+        letter-spacing: 0.06em;
+        color: rgba(220, 220, 212, 0.42);
+        pointer-events: none;
+      }
+      #keys {
+        position: fixed;
+        right: 18px;
+        top: 14px;
+        font-size: 10px;
+        line-height: 1.7;
+        text-align: right;
+        color: rgba(220, 220, 212, 0.34);
+        pointer-events: none;
+      }
+      #keys b {
+        color: rgba(255, 168, 96, 0.85);
+        font-weight: 500;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <div id="hud"></div>
+    <div id="info"></div>
+    <div id="keys">
+      <div><b>1</b> cross · <b>2</b> t · <b>3</b> deadend</div>
+      <div><b>4</b> fork · <b>5</b> uturn · <b>6</b> ring · <b>7</b> multi</div>
+      <div><b>g</b> 节点叠加 · 拖拽平移 · 滚轮缩放</div>
+    </div>
+    <script type="module" src="/src/world/road3/lab.ts"></script>
+  </body>
+</html>
+

@@ -1,6 +1,6 @@
 import type { Geo } from '../geo';
 import type { Tokens } from '../types';
-import { CLASS_FRICTION, ROAD_LIFT } from './roadSpec';
+import { CLASS_FRICTION, ROAD_LIFT, isVehicleTunnelClass } from './roadSpec';
 import type { SurfaceHit } from './roadSpec';
 
 interface Seg {
@@ -55,6 +55,9 @@ export class RoadSurfaceIndex {
   /** 单条 token 写入 segs/grid；进口口袋是后追加的，也要走同一份索引。 */
   addToken(t: Tokens) {
     if (/footway|pedestrian|path|cycleway|steps/.test(t.c)) return;
+    // 地下人行通道/车库坡道/地下公交站不进路面索引：它们埋在广场/建筑下面，
+    // 一旦被 sample() 命中，车辆会被吸到地下 7~10m 的洞身里。
+    if (t.u && !isVehicleTunnelClass(t.c)) return;
     const fr = CLASS_FRICTION[t.c] ?? 0.9;
     for (let i = 0; i < t.p.length - 1; i++) {
       const x1 = t.p[i][0];

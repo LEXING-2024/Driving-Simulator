@@ -10,10 +10,11 @@
 ## 0. 命令与端口
 
 ```bash
-npm run dev        # vite --host 127.0.0.1，配置端口 5173
+npm run dev        # vite --host 127.0.0.1，唯一端口 5173
 npm run build      # tsc --noEmit && vite build，必须零报错
-npm run bake:roads # 构建期预烘焙路网 → public/data/road-bake.json.gz（约 82.3MB，改几何后必须重跑）
+npm run bake:roads # 构建期预烘焙路网 → public/data/road-bake.json.gz（改几何后必须重跑）
 npm run bake:props # 构建期预烘焙路灯/护栏/树位 → props-bake.json.gz / nature-bake.json.gz（需路网 bake 已就绪）
+npm run bake:terrain # 构建期烘焙 5m/1m 离线地形瓦片 → public/data/terrain（需路网 bake 已就绪）
 npm run preview
 npm run data:map   # node tools/build-map.mjs → public/data/world.json
 npm run data:dem   # node tools/fetch-dem.mjs  → public/data/dem.json + dem.bin
@@ -32,15 +33,11 @@ npm run data:water # node tools/merge-water.mjs → 把水系 relation 并进 da
 
 `merge-water` / `compact-osm` 都必须带文件参数（`data:water` 无参时自动扫描 `data/raw/osm/*water*.json`）。**重跑 normalize 会覆盖 `data/raw/layers.json`，西江/星湖这些水系关系随之消失** —— 一定记得再跑一次 `data:water`，否则地图上大江大湖整片不见，只留小水塘。
 
-**端口有三个，别记错**：
+**dev server 只有 5173 一个，不要再开第二个。** `vite.config.ts`、`tools/*-shot.mjs`、`tools/qa-shots.mjs`、`bake:terrain`、`启动游戏.bat` 全部走 5173，统一由 `tools/lib/dev-server.cjs` 的 `ensureDevServer()` 处理：先探 `http://127.0.0.1:5173/@vite/client`，已在跑就直接复用，没跑才自己起一个 `--strictPort`，脚本结束时只关自己起的那个。
 
-| 用途 | 端口 | 出处 |
-| --- | --- | --- |
-| `npm run dev` 默认 | **5173** | `vite.config.ts` |
-| `.qa/*.cjs` 无头脚本 | **5174** | 多数硬编码；`boot*.cjs` 默认 5173，可用 argv 覆盖 |
-| `启动游戏.bat` | **5180**（`--strictPort`） | 批处理里显式传参 |
+`bake:roads` / `bake:props` 用的是 `vite preview`（4185 / 4186），服务 `dist/` 构建产物的一次性进程，不是 dev server，跑完即退 —— 这两个不用改，也不要拿它们当日常预览端口。
 
-跑 `.qa` 脚本前必须 `npm run dev -- --port 5174`，否则 `page.goto` 直接超时。告诉用户访问地址时按他的启动方式给，别默认 5173。
+告诉用户访问地址时只给 `http://127.0.0.1:5173/`。
 
 `tsconfig` 是 `strict: true` + `noEmit`，`include: ["src"]`，`target ES2022`，`isolatedModules`，并且已开启 `noUnusedLocals` / `noUnusedParameters`。`tools/` 下的 `.mjs` 不参与类型检查。
 
@@ -72,7 +69,9 @@ src/
       RoadJunctionCache.ts / RoadBakeStatic.ts  缓存协议与构建期 bake
     scene/                Buildings / Nature / Props / Sky / Stream / 静态 bake
     infra/                Bridges / Rail
-    terrain/              Terrain
+    terrain/              Terrain / 离线地形瓦片加载与烘焙
+      Terrain.ts          运行时多分辨率网格、隧道洞口开挖、exportTileSet
+      TerrainTiles.ts     manifest 读取、int16 解码、zonesFor 取块
     landmarks/            地标构件与画廊
     Geo / geom / types / projection / World  世界公共层
   vehicle/ ui/ sim/ core/ 车辆、界面、规则、数学/输入/音频
@@ -80,11 +79,40 @@ data/
   README.md               数据目录约定
   raw/                    OSM/DEM 原始输入（不打包，见 data/README.md）
   queries/                Overpass 查询快照（不打包）
-public/data/              仅运行时 6 个文件，构建会原样复制
+public/data/              运行时数据（含 dem.bin、地形瓦片、路网/道具 bake）
 archive/                  备份、旧烘焙、QA/临时产物（不打包）
 ```
 
 `RoadNetwork` 的外部入口仍是 `src/world/road/RoadNetwork.ts`；它 re-export `roadSpec` 的常量与类型，所以 Terrain / Props / Vehicle / Stream 不需要知道规格层拆到了哪个文件。新增道路几何代码时：纯函数放 `roadGeometry.ts`，查询放 `roadSurface.ts`，路口索引放 `roadJunctionIndex.ts`，路口转角/标线放 `roadCornerGeometry.ts` / `roadMarkings.ts`，纵断面辅助放 `roadCorridors.ts` / `roadNodeHeights.ts` / `roadJunctionFlatten.ts`，不要再堆回主类。
+
+### 0.2 质检基建（改完路网先跑这两个）
+
+```bash
+npm run qa:map                 # 全图体检：拓扑/断面/纵断面/地形 四层，约 20s
+npm run qa:map -- --only=profile --max=2000 --out=qa-profile
+npm run qa:map -- --strict     # 有 P0 时退出码 1（CI 用）
+npm run qa:shots -- --update   # 30 个固定机位建/更新黄金图基线（自动复用/启动 5173）
+npm run qa:shots               # 拍当前图并与 .qa/shots/golden 逐像素比较 → .qa/shots/report.md
+```
+
+`tools/qa-map.mjs` 直接读 `public/data/road-bake.json.gz` 的**最终** token/elev，所以必须 `npm run bake:roads` 之后再跑，否则测的是旧几何。四个容易踩的坑：
+
+1. **token.id 不唯一**（一条 OSM way 被路口切成多段共享 id，54,004 token / 33,646 unique）。任何 per-token 查表只能用**数组下标**；junction 进口的下标是 `outside[].tokenIndex`（-1 是合成进口，要跳过）。
+2. **地形检查必须复刻 `Terrain.nodeHeight()`**：先按 `buildRoadTop` 把地面道路路基标高压到 20m DEM 节点，再取 3×3 最低值 -0.02 封顶，最后按 `buildNear` 的 `(a,c,b)/(b,c,d)` 三角剖分插值。直接拿原始 DEM 比路面会把设计上的路堑/路堤全判成穿模（实测 99 万条假 P0）。
+3. **双幅判据用“砍半前”的宽度**：`splitSharedWidthRoads` 按 `(wA+wB)/2-1` 配对，拿砍半后的 7.3m 反推只会得到 6.3m，合法配对全变“回归”。
+4. **台阶检查要排除发卡弯**：≤8m 内 >2m 在回头弯上是正常爬升，判据看前后段方向差 >60° 就跳过。
+5. **qa 读的是 bake 里的 `baseTokens`**（`public/__bake-export.html` 只导出 `baseTokens` + 路口数据）。改纵断面的 pass 必须排在 `this.baseTokenCount = …` 之前，才会写进 `road-bake.json.gz`；放在 `buildSurface` 之后只会改运行时内存，qa 看不到。
+6. **`bake:roads` 失败先看 `dist/assets` 被占用**（`ENOTEMPTY`）——先 `Remove-Item -Recurse -Force dist\assets` 再重跑；另外**删 token 级别的 pass 会让导出页崩**（`dropTwinFragments` 试过一次就炸，页面直接不返回），要删就删整条 way。
+
+当前基线（2026-12-03 第六轮烘焙，78.1MB）：**P0 275 · P1 2271 · P2 4622**。四项已知残留：
+- T1 2 对（吉庆大道 11974/8965、11975/9162）：同向全宽双线，`splitOverlappingTwins` 已把中距 ≤6.5m 的 19 对减半，这几对因 OSM 里两条 way 长度差 3~5 倍、分位判据够不上；
+- S2 8 条（四莲公路 1148、永安大道 9363、滨河路 4096 等）：减半后的半幅与对幅中距 14~21m，`restoreOrphanHalves` 只在**同侧 3/5 采样点都能找到反向对幅**时才还原，这几条在路口附近能“借”到对幅，需要按段而不是按 token 判；
+- P1a 1 处（33662，无名 unclassified，7.2m 内 2.2m）：`limitLocalSpikes` 在纵断面收口后和 surface 前各跑一次（两次分别命中 4 / 6 条），这一条仍未命中，待查（不是判据漏，是它被后续 pass 重造）；
+- G2 8 / G5 134：汕湛高速桥与地面的分层判据问题，未动。
+
+纵断面最后有两道收口（`RoadNetwork.finalizeProfiles`）：`buildCorridors` / `relieveBridgeApproachGrades` 之后做一次全局限坡（修 2–6m 的孤立台阶与超限坡），路口统一/拉平/桥头焊接之后再只做**局部台阶扩散**（不整体重限坡，否则会把进口标高改走、P2a 反而变多）。改这两处后必须重跑 `bake:roads`。
+
+`tools/qa-shots.mjs` 第一次运行会把“路名 + 里程比例”解析成 `.qa/shots/cameras.json` 固定下来；基线在 `.qa/shots/golden/`，变化超过 1.5% 像素即判 changed。机位坐标用的是世界米制（与 `world.json` 同一套投影），不要手改，改 SPEC 里的路名/比例。
 
 ---
 
@@ -244,6 +272,15 @@ roads.sample(x, z, yHint?) → SurfaceHit
 
 其他入口：`nearestCenter(x, z, maxDist=18)`（地形压平用，返回 `{d, y, half}`）、`nearestSignal(x, z, maxDist=80)`（返回 `d = hypot - radius` 最小的控制器）、`speedLimit(t)`、`headingAt(t, dir)`、`nextWay(t, dir, rnd)`、`randomRoad(rnd)`、`nearestRoad(x, z, max)`、`pickSpawn(x, z, max=1200)`、`districtAt(x, z)`。
 
+### 4.3 `splitSharedWidthRoads()` —— 对向幅砍半，判据是"真的叠在一起"
+
+构造 token 后会按同名/同宽度/近似平行配对，把"同一条街的两幅被写了全宽"的 token 砍成半幅（`w/2`、`l/2`）。
+
+- **判据只有一条：中心线中位距 `dmin < (A.w + B.w)/2 - 1`**（两条 ribbon 真的叠住/几乎贴住）。`dmin < 4` 视为同一条路（首尾相接），跳过。
+- 旧写法把 `o=1` 的允许间距放宽到半宽和 **+9m**，结果把分离式主干路当成"重复写了全宽"：实测全图 **3947 条 token（占 7%）** 被砍成 `w7.3 / l2`，迎宾大道／商业大道／工业大道／时代大街全在内。用户报的"东进大道只有 2 车道，不是 4 车道"就是 `7666/9094`、`12891/13191` 两对（各 14.6m/4 车道、中心线相距 20–24m、中间 7m 中央绿化带）被砍成 7.3m/2 车道。
+- 改判据后仍被砍的约 1900 条（`dmin` 4–13.6m，即两幅确实重叠），那才是这条规则该管的。
+- **这条规则在 bake 阶段生效**（`baseTokens` 是砍半后的结果），改完必须 `npm run bake:roads`。复核方式：`.qa/probe-halved.cjs` 对比运行时 `roads.tokens` 与 `world.json` 的 `w/l` 差异；`.qa/probe-tokens.cjs <名字片段>` 看某一族道路的 `w/l` 分布。
+
 ---
 
 ## 5. 启动流水线
@@ -304,18 +341,19 @@ Sky(scene)  →  Terrain(geo)  →  await RoadNetwork.create(geo)
 | `aBridge` | 桥 | `t.b` → 每 42m 一道伸缩缝 |
 | `aWidth` | 总宽 | 决定线宽占 UV 比例 |
 | `aLen` | 总长 | 路口前后 9m 收线用 |
-| `aMark` | 此处是否可画线 | 0 = 路口进口区，不画 |
+| `aMark` | 标线许可位掩码 | 1=左侧边线 / 2=右侧边线 / 4=中心线·车道线 / 8=设计速度≥60km/h；0 = 路口进口区，不画 |
 
 `uv.x` = 横向 0…1，`uv.y` = 沿路里程（米）。
 
-片元逻辑（`RoadNetwork.ts:1978-2051`）：
+片元逻辑（`roadMaterial.ts`）：
 - `kind > 1.5` → 沥青 ×0.92（道砟/步道）
 - `kind > 0.5` → 人行道方砖（`uv * (width, 1.9)` 打格）
-- 否则是机动车道：**只在 `aLanes > 0.5 && aMark > 0.5` 时画线**
-  - 边缘白线：`uv.x = 0.028 / 0.972`
-  - 双向：中心双黄线 `±0.012`（`vec3(0.92,0.72,0.24)`），车道线在 `0.5 ± i/laneHalf × 0.5`
-  - 单行：车道线在 `i/lanes`
-  - 虚线周期 **9m**（`fract(uv.y / 9.0)`）
+- 否则是机动车道：**只在 `aLanes > 0.5 && aMark > 0.5` 时画线**，白、黄两套掩码各自累加、最后分别 mix（同一条 ribbon 左右两侧可能一黄一白）
+  - 线宽：`band()` 第三参是**半宽**且带软边，按 `0.10 / aWidth` 写（旧值 `0.15/w` 实际铺出 20cm 以上）
+  - 边缘线：右侧 `uv.x = 0.972` 恒白；左侧 `0.028` 在 `aOneWay > 0.5` 时取黄实线（GB 5768.3-2025 单向幅左侧是中央分隔带），双向路两侧全白
+  - 中心线：`aLanes ≥ 3.5` 双黄实线（线心 `±0.15/w`、缝 15cm）；`≤3` 车道单黄虚线 `0.5`
+  - 车道线：双向 `0.5 ± i/laneHalf × 0.5`，单行 `i/lanes`，全白虚线
+  - 虚线：实段占 40%，周期 10m（2m 实 4m 空）或 15m（6m 实 9m 空），由 `aMark` 位 8 按设计速度选档
   - 车辙磨损：按 `fract(uv.x × lanes)` 压暗
   - 湿滑：`asphalt *= mix(1, 0.72, uWet)`
 
@@ -356,8 +394,9 @@ Sky(scene)  →  Terrain(geo)  →  await RoadNetwork.create(geo)
 
 - 规则只有一处：`shoulderWidthFor(c, b, u, w)`（`RoadNetwork.ts` 模块级导出）。桥 0.4 / motorway·trunk 2.5（`*_link` 1.5）/ primary·secondary 且 `w≥9` 为 0.6 / **隧道 0** / 其余 0。乡道两侧是裸土，没有可辨路缘，一律不加。
 - 画法：`addOffsetStrip(roadB, rp, re, side*(t.w/2+sh/2), sh, lift-0.003, {lanes:0, oneway:1, kind:5, width:sh})`，`aLanes=0` → 不画任何标线；掉头弧与环岛弧（`t.uturn || t.ra`）跳过。
+- **单向幅只铺外侧（`+1`）一侧**：`for (const side of t.o === 1 ? [1] : [-1, 1])`。单向幅内侧是中央分隔带，现实只留 0.5–0.75m 左侧余宽，两侧都铺会在分隔带边上多出 2.5m 无标线沥青（用户报"车道左边多出一部分道路"）。`+1` = 行进方向右侧，与同文件人行道 `t.o === 1 && t.w >= 11 ? [1] : [-1, 1]` 同一约定。垫层跟着走：`oneSide` 时 `underExtra = shW`、折线用 `offsetPath(rp2, shW/2)` 右移，否则中央分隔带一侧会露出 1.75m 深色薄板。
 - **-3mm 不只是防 z-fighting**：路口 core 和环道铺面都画在它之上，路肩在路口/环口处的重叠段会被自然盖住，所以不需要额外裁剪。
-- 改 `shoulderWidthFor` 必须同时看三处连带：人行道偏移 `t.w/2 + shW + 0.95`、垫层宽度 `t.w + 1.0 + 2*shW`（不扩会露出悬空薄板）、护栏偏移 `Props.ts` 的 `t.w/2 + grSh - 0.18`（不跟会扎在路肩中间）。
+- 改 `shoulderWidthFor` 必须同时看三处连带：人行道偏移 `t.w/2 + shW + 0.95`、垫层宽度 `t.w + (oneSide ? shW : 2*shW)`（不扩会露出悬空薄板）、护栏偏移 `Props.ts` 的 `t.w/2 + grSh - 0.18`（不跟会扎在路肩中间）。
 - **不要拿影像去"校准" `w`**：0.55 m/px 下 0.15m 标线只有 0.27px，52 个分段实测峰位复现率最高 31%，数不出车道数；影像只能测总宽（0.5m 级特征，±0.5m）。远端乡道用绿度判路幅会把裸土/场院算进去，量出 30–48m 的荒唐值。
 
 ### 6.3 几何与工具基元（`src/world/geom.ts` / `src/core/math.ts`）
@@ -384,30 +423,70 @@ clamp / damp / smoothstep / wrapAngle / rad / hash2(x,z) / RNG(seed)
 
 ## 7. 地形
 
-`Terrain` 有两层网格，职责不同：
+`Terrain` 是**多分辨率瓦片集**：近景由 20m 底网 + 5m 城区块 + 1m 重点块叠成，远景一张粗网。
 
 | | 近景 | 远景 |
 | --- | --- | --- |
 | 尺寸 | `nearSize` 2800（low 2400 / high 3200） | 整图 384×432 |
-| 网格步长 | `geo.meta.step` = **20m** | ≈70m |
-| 对齐 | 对齐 DEM 节点（`x0 = minX + k×step`） | — |
-| 跟随 | 玩家移动 > 160m 重建 | 用片元 `discard` 在近景矩形内挖洞（`uNearCutCenter/uNearCutHalf`，§15 坑 18） |
+| 网格步长 | 20m 底网；端州/鼎湖 5m；牌坊/大冲/隧道洞口与明挖洞身两侧 1m | 约 189.4m × 240.5m |
+| 对齐 | 所有块按 20m DEM 节点对齐（`x0 = minX + k×20`） | — |
+| 跟随 | 玩家移动 > 160m 重建；5m 只做玩家周围 800m，1m 只做 600m | 用片元 `discard` 在近景矩形内挖洞（`uNearCutCenter/uNearCutHalf`，§15 坑 18） |
 
-`step` 的声明值是 `16`，但构造函数立刻被 `geo.meta.step`（20）覆盖。**注释里的"16m"是过时的，实际 20m。**
+`Terrain.nearTiles` 是 `TerrainTile[]`，每块带 `step/x0/z0/nx/nz/hs/mesh`。20m 底网在 5m/1m 覆盖处**不生成对应 quad**；5m 块在 1m 覆盖处同理；高精度块外沿有 2.6m 裙边盖 T 形接缝。**不同精度不混排进同一张规则栅格**，而是同一数据集下的分块瓦片；`heightAt()` 按“最高精度块优先”采样 `hs`，车辆贴地与画面同源。
 
-近景建的 5 件事，顺序不能反：
+### 7.1 离线分发包（`public/data/terrain`）
 
-1. `heightAt(x,z) - 0.06` 取基础高程
-2. `buildRoadTop()` 把**实际路基标高**（已平滑的 `t.elev`）写到 DEM 节点栅格：路基节点直接压到 `roadTop - 0.34`，相邻节点只挖不填 → 三角面自然形成路堤/路堑边坡
-3. `flattenRoundabouts()` 把环岛削成低于路面 0.28m 的平台，外扩 14m smoothstep 接回
-4. `carveTunnelOpenings()` 只挖敞开引道和洞口（明挖 `cut` 挖两端，山岭 `mountain` 只挖洞口槽，绝不沿路开沟）
-5. `updateTunnelMask()` 写 1024² DataTexture，片元里 `discard` 掉洞顶以下的地形（解决 20m 网格把土三角伸进隧道）
+**这是可直接分发的数据，不是运行时才生成的“伪瓦片”。** 20m 全图层沿用 `public/data/dem.bin`，5m/1m 由构建期烘焙落盘：
+
+```
+public/data/terrain/
+  manifest.json           版本/格式/20m base 指针 + 324 条瓦片索引
+  5m/5m_<x0>_<z0>.bin     202 块，端州/鼎湖，按 600m 切块
+  1m/1m_<x0>_<z0>.bin     122 块，牌坊/大冲/隧道洞口与明挖洞身，按 300m 切块
+```
+
+- 当前实测：**324 块 / 12.29 MiB**（含 manifest 12.40 MiB）；加 `dem.bin` 36.06 MiB，离线地形总包约 **48.4 MiB（50.7 MB）**。不要凭 1m 块数 × 300×300 估大小，很多块是 20–160m 的洞口/边条。
+- 格式固定 `int16-le`，`heightScale 0.1`、`heightOffset 0`；采样数是 `(nx+1)*(nz+1)`，按行优先。manifest 的 `base` 指向 `../dem.bin`，不要另拷一份 20m 数据。
+- `TerrainTileSet.load()` 在首屏**并发 8 路全量读取**所有块并解码成 `Float32Array`（运行内存约两倍于磁盘）。`Terrain.loadTileSet()` 在路网之后、`setRoads()` 之前 await，保证首帧就近块用离线高度。
+- **任意一块缺失/字节数不符，整套 tileset throw，Terrain 自动回退运行时生成**（`console.warn` 会打印具体文件）。所以发布前必须核对 `manifest.tiles.length` 与实际 `.bin` 数量、每条 `bytes`。
+- 烘焙命令：`npm run bake:terrain`（`tools/bake-terrain.cjs` 复用 5173 上已有的 dev server，没有才自起一个、烘焙完自动关；Puppeteer 调 `terrain.exportTileSet()`，先写 `F:\terrain-bake-tmp`，完整后再整体 rename）。**改了路网几何、隧道 `portal/coverTop`、`flattenRoundabouts`、`relaxRoadCutSlopes`、`roadTopNear`、`carveTunnelOpenings` 或 `allBakeZones` 后必须重跑**；只改运行时材质/颜色不用重跑。
+- `allBakeZones()` 先按 20m 对齐、`mergeZones` 合并重叠区、再 `splitZone` 切块；5m 600m / 1m 300m。**不要绕过 merge 直接 split**：分离式隧道两幅的洞口矩形常常重叠 1–20m，不合并就会生成同名文件（历史故障：549 条 manifest 只有 524 个唯一文件）。
+- **隧道洞口回填不能压到另一幅车行道**：`carveTunnelOpenings().restoreOutside()` 只跳过 `hit.tunnel`、本 token、以及 `trenchNearCut` 里的下沉引道；**不能退回到 `hit.onRoad` 全跳过**。后者会把洞口附近的新园六街/罗隐路也跳过，1m 瓦片留下几十米宽低槽，视觉上就是地面塌陷（鼎湖山牌坊前隧道 2026-12-04 实测）。
+
+近景建块顺序不能反：
+
+1. `nodeHeight()` = `groundAt - 0.03`，再按 `roadTop` 20m 节点压低：**路基格点用自己的格点值 `roadTopAt()`**（取 3×3 最小值会把盘山路上下两幅压到同高，上面那幅悬空），非路基格点用 `roadTopNear()` —— 12m 内压到路面，再往外按 **1:0.8** 允许抬升（早期直接取 3×3 最小值 = 60m×60m 全压平，坡地上就是几十米竖直崖壁，2026-12-04 修）
+2. `markTrenchNearCut()` 先标出洞口 220m 内的下沉引道；`buildRoadTop()` 跳过这些 token（以及桥/隧道），否则 3×3 会把洞口压成 60m 宽低槽
+3. `buildRoadTop()` 把**实际路基标高**（已平滑的 `t.elev`）写到 20m 节点栅格：路基节点直接压到 `roadTop`，相邻节点只挖不填 → 三角面自然形成路堤/路堑边坡
+4. `flattenRoundabouts()` 把环岛削成低于路面 0.28m 的平台，外扩 14m smoothstep 接回
+5. `relaxRoadCutSlopes()` 把切方一侧的崖壁削成 1:1 坡（只削不填、路基格点不动、80m 掩膜）；必须在 `carveTunnelOpenings` **之前**，洞口断面是设计形状
+6. `carveTunnelOpenings()` 只挖敞开引道和洞口；明挖 `cut` **洞口开挖半径只到 `w/2+0.6`（挡墙在 `w/2+1.15`）**，并在墙外 `w/2+1.25` 起把地形抬回原地形下 0.25m，防止墙脚黑槽。下沉引道用 `w/2+0.6` 窄半径单独 `lower()`，**墙外回填只跳过 `hit.tunnel` / 本 token / `trenchNearCut`，不能退回 `sample().onRoad` 全跳过**：后者会把新园六街等地面道路也跳过，留下大坑（§7.1）。
+7. `updateTunnelMask()` 写 1024² DataTexture，片元里 `discard` 掉洞顶以下的地形；明挖 `cut` 两端各退 2m 并把半径在 12m 内渐收
+8. `addTileSkirt()` 给 5m/1m 块外沿加 2.6m 裙边
 
 远景额外做 `clearRoadPokes()`：逐条地面道路采样，凡三角插值高于路面就把该三角三顶点整体下压（MARGIN 0.9m）。
 
-`colorAt()` 三档配色：城区（h<80 且落在 3 个 URBAN 锚点内）灰 / h>120 深绿 / 其余草绿；坡度 > 0.5 往岩灰插值。颜色按 DEM 节点索引缓存（上限 30 万条后整体清空）。
+`colorAt()` 三档配色：城区（h<80 且落在 3 个 URBAN 锚点内）灰 / h>120 深绿 / 其余草绿；坡度 > 0.5 往岩灰插值。颜色按 20m DEM 节点索引缓存（上限 40 万条后整体清空；1m 顶点共享同一格颜色）。
 
-**高程查询统一走 `Geo.heightAt()`，不要自己插值。**
+**高程查询统一走 `Terrain.heightAt()`（玩家看到的地形），不要自己插值；远景/加载前才退回 `Geo.heightAt()`。**
+
+### 7.2 DEM 是混合底图，重建必须用 SRTM 原始备份
+
+`public/data/dem.bin` 不是单一 DEM，而是 **FABDEM 地面 + SRTM 堤顶 + OSM 水面** 的四区融合结果（`dem.json source` 字段可证）。重建链路：
+
+```bash
+node tools/build-dem-hybrid.mjs   # 产物在 outputs/dem-hybrid/，不直接写 dem.bin
+node tools/apply-dem-hybrid.mjs   # 把融合窗口（i=29,j=44, 3573×5098）盖进 public/data/dem.bin
+npm run bake:roads && npm run bake:terrain && npm run bake:props
+```
+
+三个必须知道的点：
+
+1. **`build-dem-hybrid.mjs` 的 SRTM 源必须读 `archive/backups/dem-swap-20261203/dem-srtm-original.bin`**。`public/data/dem.bin` 在 12-03 已被混合结果覆盖，拿它当 SRTM 用等于把已经削平的 FABDEM 地面再写一遍，堤顶永远补不回来（2026-12-04 实测）。
+2. **`LEVEES` 必须同时包含端州/高要 10 条和鼎湖 5 条**。鼎湖：沿江路 12725（坑口）/ 15482（广利）/ 12887（永安）、堤坝路 7734（沙浦）、黄布沙堤围巷 14024。漏掉任何一条，该段就直接吃 FABDEM，6~10m 宽的堤顶在 20m 栅格里被压成缓坡（永安/广利实测堤顶低 2.1~2.6m，2026-12-03 的回归就是漏了这 5 条）。
+3. 写堤是 `if (top > h[idx]) h[idx] = top`（**只抬不压**）。对 FABDEM 已经高于 SRTM 脊的段（沙浦堤坝路）不会降回去，这是故意的；想压低必须另写规则，不要直接改成赋值。
+
+改完 DEM 必须按顺序重烘：`bake:roads`（路面纵断面跟 DEM 重拟合）→ `bake:terrain`（5m/1m 瓦片）→ `bake:props`（护栏按 `fill` 判定，填方变了护栏就变）。
 
 ---
 
@@ -415,6 +494,7 @@ clamp / damp / smoothstep / wrapAngle / rad / hash2(x,z) / RNG(seed)
 
 ### 8.1 `Buildings`
 
+- **`RENDER_BUILDINGS` 现在为 `true`**（2026-12-03 打开）。关闭时 OSM 楼和程序化补建都不生成、不渲染、不参与碰撞，城区就是一片空地；单栋楼只是 12 面的盒子，实测开启后三角面只多 5 万级，代价可以忽略。
 - 3 套共享材质：`wallMat`（facade map + emissiveMap）、`shopMat`（橱窗）、`roofMat`。
 - 每栋：`base = 最低角点 - 0.7`，`top = 中心高程 + b.h`，`wallBase = base + bandH`（2.2–4.4m 高的底层商铺带）。
 - 几何按分块懒生成（`buildChunk(rect)`），`castShadow = false`。
@@ -455,6 +535,10 @@ clamp / damp / smoothstep / wrapAngle / rad / hash2(x,z) / RNG(seed)
 
 **没有信号灯、没有锥桶、没有行人、没有非机动车。** 信号灯的灯杆、灯头、实例化、位置计算和更新方法已全部从 `Props` 删除；不要按旧文档恢复。
 
+**灯杆与护栏都按 1200m 网格分块**（`LIGHT_CELL` / `LIGHT_RANGE`，`Props.updateStream(px,pz)` 每帧按距离开关）。全图一次画完是 101,419 根灯 + 15,506 段护栏，实测 10,846,709 面 → 分块后 1,778,611 面，同一机位 FPS 20 → 35（Intel Iris Xe，1600×900）。新增全图实例化物件必须同样分块，不要再往 `group` 里塞一个合并 Mesh。
+
+路灯判定有个坑：`roads.sample()` 的半宽容差是 `half + 1.8`，而灯位偏移只有 `half + 1.4`，所以**不能**用 `if (sample(x, z).onRoad) continue` —— 那会把全图每一根灯杆都跳过（2026-12-03 实测 `lights 0`）。只跳过“压到别的 token 上”的点（`hit.token !== t`）；桥上灯杆的 y 必须用 `hit.y`，用 `geo.heightAt` 会把 9.2m 灯杆埋进谷底。
+
 ### 8.5 桥/高架的真实净高（2026-12-03）
 
 `alignment.ts` 的 `fitBridge` 里，陆上点的约束不再是「地面 + 0.25」：
@@ -470,6 +554,41 @@ minLand     = min(targetClear, max(0.9, climbCap))
 - 引道抬升上限仍是 `Math.min(6, lift)`：引道链普遍只有 100~300m，放大到 30m 试过，断崖从 1 处变 2 处。
 - 现状（493km 桥）：`fill` p50 2.0m、p90 16.4m；`>6m` 394km，`<3m` 只剩 55km，其中 25km 是 40m 以下的涵洞级。
 - 高架（无 `bridge` 标签但 `fill > 6` 且 `d > 120` 的机动车道）走同一套桥墩/桥台，`Props` 里 `viaduct` 分支，阈值别再调回 10。
+- **桥头短引道**（8–90m、纵坡超过 `max(4.5%, 0.9×maxGrade)`、另一端是桥）由 `relieveBridgeApproachGrades()` 把上游路口整体抬高（单点 ≤2.2m），沿引道全长渐收、桥头端不动，沿相交道路按 120m 渐收。它只改**地面引道**，不碰桥面净空；大冲东进大道辅路的 42.6m/6.4% 段因此降到约 2.5%。该 pass 只做一次，静态 bake 里已经包含；改完必须重跑 `npm run bake:roads`。
+- **平行桥面找平**（2026-12-03）：`alignParallelBridgeDecks()` 在 `buildCorridors()` 之后跑，把同名/同宽/同层的平行单行桥按 9 点采样互相对齐，**只抬高较低的一条**，抬升量本身做 8% 限坡（`canGrade` 只校验“新增坡度”，不拿既有陡坡否决整对），桥端抬升量按**坐标**传给相邻地面引道（和 `weldBridgeEnds` 同一归并方式，不能用 OSM 节点 id）。大冲东进大道 8930/8932 从 2.62m 中位差降到 **0.24m**，7548/10118 地面双幅降到 **0.65m**。改完同样必须重跑 `bake:roads`，并补 `bake:props`。
+
+### 8.6 隧道分类、洞口与地形（2026-12-03）
+
+**分类**（`RoadNetwork.fitTunnelRuns`，25m 等距地面重采样 `sr[]/gg[]`）：
+
+- 分类只看等距剖面，**不能拿几何点**：广佛肇 4.2km 的 way 只有 5 个点，其中 3890m 无节点，按几何点采样会让 `relief=0`，山岭隧道被判成明挖、洞身压到全线最低地面以下 60m（洞口变 50m 深的天坑，桥面与洞口差 73.7m）。
+- `relief ≥ 13 且 d ≥ 130` → `mountain`；否则 `cut`；`d < 55 且 relief < 5` → 不是隧道。
+- `mountain` 洞口标高：`portalArm()` 只按「同坐标 12m 内 + 方向连续」找对接臂，**不再用 `|arm - 地形| <= 10m` 拒绝桥面**；`mountainPortalHeights()` 直接把洞门钉到臂端，两洞高差超过 `0.028 × d` 时先压低较高一侧的桥/引道、再抬高较低一侧（桥/引道线性过渡，隧道端 smoothstep）。二广高速 37/1202 的桥面比洞口地形高 15~21m，旧 10m 规则会拒绝真实桥面、再把洞门按到地形上，形成洞口陡坡；现在桥端（3124/39/1205/1201）会被压到洞门标高，洞内实测最大坡 2.4~2.8%。
+- **短山岭隧道不能用「洞门抬到桥面」硬顶**：37/1202 这类 203~283m 的浅埋隧道，洞门抬到 56m 后洞身会悬在地面以上，`fitTunnel.minCover < 0.6`。此时先按 **6%** 桥/引道限坡（长度 90%）把对接臂拉回洞口地形、重新分摊并重拟合；只有拉完仍无覆土才降级 `cut`。**不要直接 `kind='cut'`**——那会把桥留在 56m、隧道压到 38m，错台比原来更大。
+- `weldTunnelPortals()` 在 `finalizeProfiles(true)` 之后、`buildSurface()` 之前做最后一轮洞门—对接臂焊接，只处理 `mountain`，且只在 fresh build 执行；热启动直接复用 bake，不能每次启动重焊。改这段后必须重跑 `npm run bake:roads`（bake 备份已移到 `archive/`，不能再放 `public/`，否则 Vite copyDir 会 EBADF）。
+- `cut` 两道护栏：`min(两端地面) - (洞顶) > 12` 或 `d > 900` → 不按隧道修；**另一道是「全段埋在土里 ≥0.6m 的断面不足 60%」→ 同样不按隧道修**（二广高速那几段 283m 的「隧道」洞顶一直露在地面上，画出来就是两口搁在谷底的水泥箱）。
+
+**地形**（`Terrain.carveTunnelOpenings` / `updateTunnelMask`）：
+
+- 洞口槽 `lower()` 有 `step*blendMul` 的 smoothstep 过渡（明挖 2 格、山岭 1.1 格）和限深 `ground - (净空+12)`。旧写法是硬 `min`、无过渡，20m 网格上只圈住一两个节点 → 一圈 20m 见方的竖直台阶，边界外那个节点立成 50m 高的针。
+- **山岭隧道只挖洞口 12m**（`half = w/2 + 2.6`）。旧写法 26m 长 + 53m 半径（≈106m 宽的大平台）会把山脚整片削平，洞口外一片平地、衬砌箱体悬在平地上方。
+- **隧道遮罩只遮洞身内部**：山岭 `[portalA+30, portalB-30]`、明挖 `[portalA, portalB]`，`rad = w/2 + 3.0`（明挖 5.5）。遮罩是「世界 y < 洞顶就 discard」，遮到洞口那一段就会把山坡沿洞顶水平削平，露出一块屋顶高的平台（就是用户看到的「悬空灰板」）。
+
+**洞门**（`Props.buildTunnels`）：
+
+- 洞门**分两类**：山岭隧道用**半椭圆拱圈**（20 段）：`spring = elev + clamp(净空*0.42, 1.9, 2.5)`、`arcA = w/2+0.4`、`arcB = max(1.4, 洞顶+0.35-spring)`；环厚 0.85、进深 1.7，含正面环带 / 拱腹 / 外弧面 / 石材压边 / 拱脚门柱 / 拱顶石檐 / 名牌（`crown+0.78`）。明挖/下沉箱涵用**矩形门洞**（两柱 + 顶梁，内缘与洞内平顶、侧墙对齐），不要套半圆拱；**明挖隧道不是城门**。
+
+**明洞断面**（`gallery()` / `headWall()` / `footOf()` / `face()`，2026-12-03）：
+
+- 只对 `mountain` 建，两端各一段：`gallery(a, gA, -1)` / `gallery(gB, b, 1)`，`gA/gB = exposedEnd()` 找「洞顶刚被地面埋住」的里程。埋进山体以后整段跳过（`prev.top < prev.ground-1.2 && cur.top < cur.ground-1.2`），否则会在坡面上摊出几十米长的绿色台子。
+- 断面：`capHalf = half+1.05`（必须宽出拱圈外缘 0.85，土才盖得住墙）、`coverUp = 1.15`（顶板 0.4 + 土层 0.75，洞口上方留一道草皮）、`slopeK = 1.2`（1:1.2）。每 3m 一段做四件事：两侧管身墙（墙底 `min(e-0.35, ground-1.0)`，箱体不悬空）、暗色顶棚（`e+clearance-0.02`）、混凝土顶板（`addBox(capHalf*2+0.2, 0.4, seg)`，朝向 `Math.atan2(-cur.nz, -cur.nx)`）、覆土四条带（左坡→顶左→顶中→顶右→右坡，**显式十点**，不要索引表）。坡脚裙边落到 `min(坡脚-1.6, ground-0.4)`，落差大的地方也不露悬空板边。
+- **断面宽度只算一次**（洞口那一格），整段同一个棱柱。逐段各自求坡脚时，边线会在「地面刚高过洞顶」的那一格突然收进来，覆土侧坡就变成一片悬空的三角帆。**洞口 9m 内坡脚从墙宽渐放到全宽**（`flare()`），相当于翼墙张开；否则端墙外侧会突然立起一片齐平的绿墙（10073 双幅洞口那块绿板）。
+- `footOf()` 横向最多 8m：地形网格 20m，放开到 20m 会把端墙摊成一片平缓斜板（两片「绿翼」）。
+- `headWall()` 端墙外轮廓 = 覆土断面本身（上窄下宽，`xAt()` 与坡面共用 `slopeK`）：宽 `W0 = capHalf+3.2`、顶 `spring+holeB+0.5`、底 `min(三处 ground, e-0.3)-0.8`；从拱心做扇形 20 段连到外轮廓，起拱线以下补两条墙腿。**不要做成大矩形**（那会变成一堵深色大框），也不要让墙宽跟到 24m 坡脚。
+- 棱柱两端都要收口：埋没端补一块端面（上半 + 坡脚到路基以下），否则地形一凹就能看见顶板断面（长明洞远端那道黑三角）。
+- **端墙材质必须给自发光**：朝北的 `MeshStandardMaterial` 只剩环境光，纯 Standard 会黑成一堵剪影（现为 `color 0x8a8880 / emissive 0x5a5850 / 0.85`）。
+- 衬砌（`aIn..bIn`，18m 步长，侧墙 + 暗色顶棚）**从明洞段末尾直接接上**（`aIn = max(gA, a+1.7)`），中间不留裸洞；暗埋段**不画混凝土顶板**（头顶是岩体，一露出来就是两块灰板），顶板只属于明洞段。`buriedFrom()` 读的是 `geo.groundAt`（挖之前的地形场），所以必须再用 30m guards 兜住被路堑切掉的那段。
+- 翼墙只给 `shallow`；`cut` 洞口外已经有连续挡墙，再补 8m 翼墙会在驾驶视角里横切车道。
 
 ---
 
@@ -605,7 +724,7 @@ HUD 刷新 **0.06s（≈16.7Hz）**，小地图 **0.08s（12.5Hz）**。UI 里�
 
 | 画布 | 形状 | 视角 | 缩放 |
 | --- | --- | --- | --- |
-| `bigmap`（大地图） | 矩形全屏 | 北向上 | 0.006–1.3 px/m |
+| `bigmap`（大地图） | 矩形全屏 | 北向上 | `minK`–1.3 px/m（`minK = max(视口宽/全域宽, 视口高/全域高)`，1600×900 约 0.022） |
 | `pause-map`（暂停） | 矩形，被左侧 `.pause-shell` 挤让 | 北向上 | 同上 |
 | `minimap`（小地图） | **竖长圆角矩形 360×418**（CSS `width: clamp(160px,13.9vw,208px)` + `aspect-ratio: 360/418`，圆角 24px） | 车头向上（可关） | **随车速动态**：`0.6×(W/360) / (1 + min(80,speed)×0.012)`，0.14 系数平滑。静止时横向约 **600m**、车心到顶约 **418m** |
 
@@ -633,6 +752,18 @@ HUD 刷新 **0.06s（≈16.7Hz）**，小地图 **0.08s（12.5Hz）**。UI 里�
 - **小地图不画视野扇形**（曾经有 ±24° 的半透明橙楔，已删）。理由：扇形正好盖住车前最需要看清的路网，`rgba(...,0.10)` 在深色底上又只是一片灰雾，纯属遮挡。车前方向靠箭头本身表达。
 - **玩家箭头带深色描边**（`lineWidth 1.2`，深色主题用 `rgba(8,9,12,0.8)`）。没有扇形之后箭头要自己撑起辨识度，压在浅色主干道上也要看得清。箭头朝向：`rotate` 为假时 `ctx.rotate(v.heading)`。
 
+**全屏大地图手势架构（2026-12-03，别再退回逐帧矢量重绘）**
+
+- 取景有 `frame` / `fullFrame` / `focusFrame` 三个 rbox：`frame` 与 `fullFrame` 都是全域，`focusFrame` 是端州+鼎湖两片城区的取景（`build()` 用两区行政范围宽度 + 两区中心中点算，宽高比 1.62）。`drawBig(reset)` 用 `containView(..., focusFrame)` 作为默认视图；`zoomTo()` 的最小缩放是 `max(canvas.clientWidth/worldW, canvas.clientHeight/worldH)`，缩小到全域也不会露黑边。
+- DOM 分层固定：`.map-world-layer` z0（低分辨率全域垫边）、`#bigmap-canvas`/`#pause-map` z1（事件面）、`.map-preview-layer` z2（手势快照，只改 CSS transform）、`.map-final-layer` z3（停手全质量帧淡入）、`.map-label-layer` z6（始终按屏幕尺寸重画）。**手势中绝不能再调用 `renderWorld()`**；`preview()` 只做 transform + `drawLabelsLayer()`。
+- 缩放状态机：`zoomTo()` 只改 `zoomState.target`，`stepZoom()` 用 55ms 时间常数追；**停手 420ms** 才 `settleZoom()` → `commitView()` 全质量渲染 + 180ms 淡入。180ms 太短，触控板惯性会在淡入里再来一格，表现为“一格一跳/越缩越糊”。
+- `captureGestureSnap()` 只在手势开始时把底图复制到预览层；`bakeFade()` 把顶层全质量帧压回底图后**必须隐藏 `previewLayers[kind]` 并置 `previewReady=false`**，否则下一轮 capture 会把旧低分辨率快照盖回底图。
+- 拖拽必须用独立的 `dragCaptured`：`pointerdown` 只置 false，**第一次真正移动（>3px）时无条件重拍快照**，不能拿上一轮遗留的 `gestureSnap` 判断。`pointerup` 时若 `dragRaf` 还挂着，先同步 `preview()` 再 `commitView()`，否则快速拖拽的所有 move 落在同一帧，rAF 被取消，画面会停在拖动前、松手才跳。
+- `pointerdown` **不要**立刻 `cancelZoom()/cancelFade()`：单击选点会让视图冻结在中间帧且预览层常驻。停动画放到拖拽真正开始的那一帧做。
+- 标签：岛屿只画 4 个江心大岛（砚洲岛/琴沙岛/沙洲岛/老鸦洲），星湖小岛名不再批量出现；字号随 `fontT = clamp((k-0.032)/0.04)` 连续变化，不在 k=0.06 处硬跳；路名 k=0.052→0.068 逐渐淡入；地名贴顶/贴底直接跳过，防止半截字。
+- 实测（1600×900，dpr1.5）：`preview` 平均 0.2ms / p95 0.6ms，`drawLabelsLayer` 平均 0.03ms，CSS transform ≈0；全质量 `renderSurface` 仍是 40–60ms，但只发生在停手后。**任何把全量 `renderWorld` 塞回 pointermove/wheel 的改动都会回到 20–40ms/帧。**
+- 对应 QA：`.qa/map-continuity.cjs`（连续 5 格滚轮 + 快速拖拽 + 单击抖动）、`.qa/map-continuity-out.cjs`（连续缩小/最小缩放/淡入后缩放）、`.qa/map-frame-perf.cjs`、`.qa/map-css-perf.cjs`；生产验收用 `map-continuity-prod.cjs`（4185）。
+
 ---
 
 ## 12. 文档、注释与代码不一致（**改之前先看这节**）
@@ -647,7 +778,7 @@ HUD 刷新 **0.06s（≈16.7Hz）**，小地图 **0.08s（12.5Hz）**。UI 里�
 | `架构与画质方案.md:245` | "F3 性能面板（FPS/帧时间/P95/tier/DPR/draw calls/tris）" | **不存在**。`handleKeys` 只处理 Esc/C/R/H/L/Q/E；性能数据只能从 Console 读 `__rd.stats` / `__rd.fps` |
 | `架构与画质方案.md:249` | "以 `HEADED=1 node .qa/gpu-probe.cjs` 为核显验收口径" | **该文件不存在**，`.qa/` 里没有 `gpu-probe.cjs`。现成可用的只有 `meshtris.cjs`（三角形）和 `bootstate.cjs`（启动态） |
 | `架构与画质方案.md` | React 18 + R3F + cannon-es | 早就不用了。`package.json` 只有 `three 0.169.0` |
-| `Terrain.ts:21` 注释 | "近景网格必须对齐 DEM 节点（16m）" | 声明值 16，构造函数被 `geo.meta.step`（20）覆盖 |
+| `Terrain.ts` 顶部 | "近景网格必须对齐 DEM 节点（16m）" | 已改为多分辨率瓦片：20m 底网 + 5m/1m 块，全部按 20m 节点对齐 |
 | `main.ts` 加载文案 | "铺设 13107 公里道路" | 与 `world.json` 的 `stats.km` 一致（这条是对的） |
 | `RoadNetwork.ts` 注释 | 多处提到"1024 阴影""88 calls"等历史快照 | 以 `__rd.stats` 实测为准 |
 
@@ -748,7 +879,7 @@ npm run data:map && npm run build
 
 不要为了"看起来高级"先加后处理再做别的 —— 顺序反了会在核显上直接塌到 20fps。
 
-### 14.2 验收（**没有 F3 面板**，用 Console）
+### 14.2 验收（**没有 F3 面板**；HUD 右上角有常驻 FPS，Console 仍可读原始值）
 
 ```js
 __rd.stats   // { calls, tris, textures } —— 实时
@@ -779,7 +910,7 @@ __rd.fps     // 最近 180 帧平均帧率
 
 - `CameraRig.update()` 每帧 `new THREE.Vector3()` ×3–4。
 - `World.update()` 每帧 `new THREE.Vector3()` ×1。
-- `UI.update()` 每 0.06s 调 10+ 次 `getElementById`。
+- `UI.update()` 的 HUD 元素引用已改为构造时缓存，且只写变化的文本节点；剩下的高频成本是小地图 12.5Hz 全量重绘。
 - `Vehicle` 每帧 5+ 次 `roads.sample()`，每次扫 9 个 90m 网格。
 - `guards()` 的自动降级非常迟钝（约 4.5 分钟才可能触发），**只降不升**，且只关阴影，不降 traffic / pixelRatio。
 - **没有 GPU 探测，也没有基准跑分。** `quality` 只能由用户在设置里手动选，代码里没有任何"好机器自动给高画质"的能力。想实现 14.1 说的向上放开，必须先补一层探测（`WEBGL_debug_renderer_info` 读显卡串，或启动时静默跑 120 帧测速），再把结论落到 `applySettings()`。**在那之前不要假装有自动画质。**
@@ -975,3 +1106,20 @@ export const WALK_LIFT = ROAD_LIFT + CURB_H;
 
 
 
+
+---
+
+## 0.3 中间文件统一放 `.tmp/`（2026-12-04 清理后）
+
+**AI 每次任务产生的临时物一律进 `.tmp/`，不许落在项目根。** 目录约定：
+
+```
+.tmp/road3/      v3 截图、探针输出、单次对拍数据
+.tmp/cleanup-<日期>/  清理时从别处挪出来的旧文件（保留可回溯，不删）
+.tmp/vite.log    dev server 日志
+```
+
+- 根目录只放：源码、配置（package/tsconfig/vite）、入口 html、AGENTS/README/方案文档、`.gitignore`。
+- `qa-*.json` / `qa-*.md` 这类报告文件**不再留在根**，跑完就进 `.tmp/qa/`；要长期留的结论写进 AGENTS.md 或 docs。
+- `.qa/` 只保留 `shots/golden`（黄金图基线）与 `shots/cameras.json`；`puppeteer` 的 `chrome-*` 临时 profile 目录（单个 100–180MB，48 个曾占 6.2GB）跑完即删。
+- `public/data/` 才是运行时数据唯一位置；根目录出现 `dem.bin` / `road-bake.json.gz` 等同名文件一律视为残留，移进 `.tmp/cleanup-*/root-data/`。

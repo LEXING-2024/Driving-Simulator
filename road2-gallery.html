@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>road2 · 真实路口拓扑画廊</title>
+    <style>
+      :root {
+        --bg: #0d0e10;
+        --card: #141619;
+        --line: #23262b;
+        --fg: #e6e4dc;
+        --dim: #8d9096;
+        --accent: #ff8a3d;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: ui-monospace, "SF Mono", Consolas, "Noto Sans Mono CJK SC", monospace;
+      }
+      header {
+        padding: 26px 30px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      header h1 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: 0.14em;
+      }
+      header p {
+        margin: 8px 0 0;
+        font-size: 11px;
+        color: var(--dim);
+        letter-spacing: 0.04em;
+      }
+      #grid {
+        display: grid;
+        gap: 18px;
+        padding: 20px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        overflow: hidden;
+      }
+      .title {
+        padding: 12px 14px 2px;
+        font-size: 13px;
+        letter-spacing: 0.04em;
+      }
+      .title b {
+        color: var(--accent);
+        font-weight: 600;
+        margin-right: 8px;
+      }
+      .title span {
+        float: right;
+        font-size: 10px;
+        color: var(--dim);
+        border: 1px solid var(--line);
+        border-radius: 3px;
+        padding: 2px 6px;
+        letter-spacing: 0.08em;
+      }
+      .sub {
+        padding: 4px 14px 10px;
+        font-size: 10px;
+        color: var(--dim);
+        letter-spacing: 0.04em;
+      }
+      .canvasWrap { background: #0d0e10; }
+      body.single header { display: none; }
+      body.single #grid { padding: 0; gap: 0; }
+      body.single .card { border: 0; border-radius: 0; }
+      body.single .title { padding: 22px 26px 2px; font-size: 20px; }
+      body.single .sub { padding: 8px 26px 16px; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>真实路网 · 拓扑直接绘制的路口</h1>
+      <p>节点/腿/环岛/跨层边 → 断面弦 → 路口面（路缘回转）→ 标线。每块图版取自 public/data/world.json 的实际坐标。</p>
+    </header>
+    <div id="grid"></div>
+    <script type="module" src="/src/world/road3/gallery.ts"></script>
+  </body>
+</html>
+

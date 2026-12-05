@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ToonMaterial 验证 · 两档硬边着色</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; left: 18px; top: 16px; z-index: 9;
+    font: 12px/1.7 -apple-system, "Segoe UI", system-ui, sans-serif;
+    color: #f6e2c8; text-shadow: 0 1px 3px rgba(0,0,0,.9); pointer-events: none;
+  }
+  #hud b { font-size: 17px; letter-spacing: .06em; display: block; margin-bottom: 2px; }
+  #hud span { opacity: .72; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://fastly.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+    "three/addons/": "https://fastly.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="hud">
+  <b>TOON-FLAT</b>
+  <span>三档硬边 · 平面着色 · 纯黑剪影 · 自发光 · 雾</span>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { ToonMaterial, toonLight, silhouetteMaterial } from './toon-flat.js';
+
+const W = innerWidth, H = innerHeight;
+
+// ?night=1 切夜景霓虹。同一套材质、同一套几何，只换颜色表 ——
+// 这本身就是这个风格最大的好处：昼夜不是"两套资源"，是两张色卡。
+const NIGHT = new URLSearchParams(location.search).has('night');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(W, H);
+renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.02;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+// 雾色就是"远处楼群融进去的那个橙"
+scene.fog = NIGHT
+  ? new THREE.Fog(0x2a1040, 150, 620)
+  : new THREE.Fog(0xb85f3a, 170, 780);
+
+const camera = new THREE.PerspectiveCamera(52, W / H, 0.1, 5200);
+camera.position.set(0, 2.34, 7.6);
+camera.lookAt(0, 1.08, -40);
+
+// 打光：插画风的光照是"设计"的，不是物理的。
+// 参考图里楼的正脸是米黄（受光）、朝街内侧是深米（中间调）——
+// 所以主光要来自相机这一侧，而不是正对镜头逆光。
+// 逆光感靠天空和雾的颜色给，不靠物体上的明暗。
+toonLight.dir.set(0.30, 0.45, 0.84).normalize();
+toonLight.ambient = new THREE.Color(NIGHT ? 0x1a1030 : 0x2a1830);
+toonLight.ambientIntensity = NIGHT ? 0.26 : 0.42;
+
+// ============================================================ 天空
+// 用一块贴平面的背景板而不是天空球：球的 UV 在赤道附近只覆盖几条像素，
+// 渐变会被压成纯色。平面直接把渐变铺满屏幕，可控。
+function makeSky() {
+  const c = document.createElement('canvas');
+  c.width = 8; c.height = 512;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 0, 512);
+  if (NIGHT) {
+    // 夜：顶部压到近黑紫，地平线是洋红 —— 中间不要过渡成灰，
+    // 一旦出现灰，整块天空就会看着像"白天调暗"，而不是"夜里发光"。
+    g.addColorStop(0.00, '#0c0618');
+    g.addColorStop(0.24, '#241046');
+    g.addColorStop(0.42, '#5a1470');
+    g.addColorStop(0.56, '#a81a72');
+    g.addColorStop(0.68, '#ff2e7a');
+    g.addColorStop(0.80, '#ff7a4a');
+    g.addColorStop(1.00, '#ffb06a');
+  } else {
+    g.addColorStop(0.00, '#6e0a30');
+    g.addColorStop(0.26, '#c8183a');
+    g.addColorStop(0.44, '#f03828');
+    g.addColorStop(0.56, '#ff5c14');
+    g.addColorStop(0.68, '#ff9a2e');
+    g.addColorStop(0.80, '#ffc462');
+    g.addColorStop(1.00, '#ffe6bc');
+  }
+  x.fillStyle = g;
+  x.fillRect(0, 0, 8, 512);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const sky = new THREE.Mesh(
+  new THREE.PlaneGeometry(7200, 3400),
+  new THREE.MeshBasicMaterial({ map: makeSky(), fog: false, depthWrite: false }),
+);
+sky.position.set(0, 240, -3400);
+sky.renderOrder = -10;
+scene.add(sky);
+
+// ============================================================ 路面
+const road = new THREE.Mesh(
+  new THREE.PlaneGeometry(26, 1000),
+  new ToonMaterial(NIGHT
+    ? { lit: 0x1a1424, mid: 0x140f1c, shade: 0x0e0a14 }
+    : { lit: 0x453b52, mid: 0x3a3249, shade: 0x2e2739 }),
+);
+road.rotation.x = -Math.PI / 2;
+road.position.z = -460;
+scene.add(road);
+
+// 人行道：两条窄米黄边。参考图里"路"不是一整块灰，边界上有一条亮线提着。
+for (const sd of [-1, 1]) {
+  const walk = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.6, 1000),
+    new ToonMaterial(NIGHT
+      ? { lit: 0x3a3050, mid: 0x2c2440, shade: 0x201a30 }
+      : { lit: 0xc9b189, mid: 0xb59d78, shade: 0x8c7458 }),
+  );
+  walk.rotation.x = -Math.PI / 2;
+  walk.position.set(sd * 14.3, 0.012, -460);
+  scene.add(walk);
+}
+
+// 路面光带：4 个顶点的梯形，硬边 + 加法混合。
+// 这个风格里"光"是几何，不是 shader 算出来的反射。
+{
+  const g = new THREE.BufferGeometry();
+  // 近端宽、远端窄 —— 透视会把几何梯形拉成画面上的"上窄下宽"，
+  // 反过来写就变成一条越远越宽的喇叭，看着像路面裂开了。
+  // 近端只比车宽一点点：起点压在车尾后方，两侧各露 0.4m 的细条，
+  // 远端几何上很宽，靠透视压成消失点 —— 这样画面上才是"下宽上窄"。
+  g.setAttribute('position', new THREE.Float32BufferAttribute([
+    -1.46, 0.022, -2.52,   1.46, 0.022, -2.52,
+    3.60, 0.022, -170,   -3.60, 0.022, -170,
+  ], 3));
+  g.setIndex([0, 1, 2, 0, 2, 3]);
+  // 光带是**不透明**的纯橙色块。半透明会把紫色路面混进来变成脏棕，
+  // 而参考图里这道光就是一块画上去的橙 —— 它不是"反射"，是"笔触"。
+  const m = new THREE.MeshBasicMaterial({ color: NIGHT ? 0xff2e7a : 0xff7a2a, fog: false });
+  const strip = new THREE.Mesh(g, m);
+  strip.renderOrder = 2;
+  scene.add(strip);
+}
+
+// ============================================================ 楼
+function makeWindows() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const x = c.getContext('2d');
+  x.fillStyle = '#ffffff';
+  x.fillRect(0, 0, 256, 256);
+  for (let r = 0; r < 3; r++) {
+    for (let col = 0; col < 3; col++) {
+      // 参考图里窗是零散的深色块，不是整齐的网格 —— 稀疏才像插画
+      if ((r * 3 + col) % 3 === 1) continue;
+      if (NIGHT) {
+        // 夜里反过来：窗是**亮的**，而且只有三种颜色，像有人开了灯
+        const litWin = ['#00e5ff', '#ff2e7a', '#ffd93c'][(r * 3 + col) % 3];
+        x.fillStyle = (r + col) % 4 === 0 ? litWin : '#151024';
+      } else {
+        x.fillStyle = (r * 3 + col) % 4 === 0 ? '#ffbe62' : '#2a2438';
+      }
+      x.fillRect(34 + col * 78, 40 + r * 76, 40, 46);
+    }
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 8;
+  return t;
+}
+const winTex = makeWindows();
+
+let seed = 20261204;
+const rnd = () => { seed = (seed * 1664525 + 1013904223) & 0x7fffffff; return seed / 0x7fffffff; };
+
+const palette = NIGHT
+  ? [0x342850, 0x2c2246, 0x3c2e5c, 0x261e3c, 0x443262, 0x2e2448]
+  : [0xe8d5b0, 0xdcc8a4, 0xe2d0ac, 0xd0bc96, 0xeee0c4, 0xd8c49e];
+const midCol = NIGHT ? 0x241c3a : 0xb99b73;
+const shadeCol = NIGHT ? 0x140e22 : 0x7d6486;
+
+for (let i = 0; i < 24; i++) {
+  for (const side of [-1, 1]) {
+    if (side === 1 && rnd() < 0.08) continue;
+    const w = 11 + rnd() * 13;
+    const d = 13 + rnd() * 11;
+    const floors = 3 + Math.floor(rnd() * 4);
+    const h = floors * 3.2;
+    const z = 8 - i * 31 - rnd() * 7;
+    const lit = palette[Math.floor(rnd() * palette.length)];
+
+    const mat = new ToonMaterial({
+      lit,
+      // 暗面必须显式指定成紫灰。靠 deriveShade 自动推导只会得到"更深的米黄"，
+      // 而参考图里米黄楼的背光面是偏紫的 —— 这是插画和写实最根本的分界。
+      mid: midCol,
+      shade: shadeCol,
+      map: winTex,
+      uvScale: [Math.max(1, Math.round(w / 12)), Math.max(1, Math.round(h / 13))],
+      flat: true,
+    });
+    const b = new THREE.Mesh(new THREE.BoxGeometry(d, h, w), mat);
+    b.position.set(side * (17.5 + d / 2 + rnd() * 6), h / 2 - 0.25, z);
+    scene.add(b);
+  }
+}
+
+// ============================================================ 霓虹（只在 ?night=1 下生成）
+// 平涂里的霓虹不是"发光"，是**画出来的三层硬边色块**。
+// 一旦上真 Bloom，量化会把光晕切成同心环 —— 这是这个风格最典型的死法。
+// 正确做法：本体一块纯色 + 一圈放大 2.4 倍的阶梯 alpha 光晕 + 地上一道竖拉反射。
+function neonGlowTex(hex) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const x = c.getContext('2d');
+  // 三层必须**反差极大**：外层极淡、内层接近实心。
+  // 三层都用 0.4/0.2/0.08 叠出来就是一块发灰的方玻璃，不是光。
+  for (const [alpha, sc] of [[0.085, 1.00], [0.20, 0.62], [0.62, 0.34], [1.00, 0.20]]) {
+    x.globalAlpha = alpha;
+    x.fillStyle = hex;
+    const w = 256 * sc, h = 256 * sc;
+    x.fillRect((256 - w) / 2, (256 - h) / 2, w, h);
+  }
+  // 灯管：几条比底色更亮的横线，是"这是灯不是贴纸"的唯一线索
+  x.globalCompositeOperation = 'lighter';
+  x.globalAlpha = 0.55;
+  x.fillStyle = '#ffffff';
+  for (let i = 0; i < 4; i++) {
+    x.fillRect(60, 64 + i * 34, 136, 3);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+function neonReflTex(hex) {
+  const c = document.createElement('canvas');
+  c.width = 64; c.height = 256;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0.00, hex);
+  g.addColorStop(0.30, hex);
+  g.addColorStop(0.62, hex + '66');
+  g.addColorStop(1.00, '#000000');
+  x.globalAlpha = 0.85;
+  x.fillStyle = g;
+  x.fillRect(0, 0, 64, 256);
+  // 横向断条：湿地反光不是一整条，是被水面切碎的
+  x.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 26; i++) {
+    x.globalAlpha = 0.35 + Math.random() * 0.5;
+    x.fillRect(0, Math.random() * 256, 64, 1 + Math.random() * 5);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+if (NIGHT) {
+  const NEON = ['#00e5ff', '#ff2e7a', '#ffd93c', '#8a5cff'];
+  for (let i = 0; i < 10; i++) {
+    for (const side of [-1, 1]) {
+      if (rnd() < 0.28) continue;
+      const hex = NEON[Math.floor(rnd() * NEON.length)];
+      const vertical = rnd() < 0.55;
+      const w = vertical ? 1.3 : 4.4;
+      const h = vertical ? 4.8 : 1.3;
+      const y = 3.2 + rnd() * 7.4;
+      const z = 2 - i * 26;
+
+      const grp = new THREE.Group();
+      const core = new THREE.Mesh(
+        new THREE.PlaneGeometry(w * 0.5, h * 0.5),
+        new THREE.MeshBasicMaterial({ color: hex, fog: false }),
+      );
+      grp.add(core);
+      const glow = new THREE.Mesh(
+        new THREE.PlaneGeometry(w * 2.6, h * 2.6),
+        new THREE.MeshBasicMaterial({
+          map: neonGlowTex(hex), transparent: true, opacity: 0.95,
+          blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+        }),
+      );
+      grp.add(glow);
+
+      grp.position.set(side * 15.5, y, z);
+      // 法线要朝街心：左幅(+X)、右幅(-X)。写反了就是背面剔除，一块都看不见。
+      grp.rotation.y = side > 0 ? -Math.PI / 2 : Math.PI / 2;
+      grp.renderOrder = 3;
+      scene.add(grp);
+
+      // 地面反射：从招牌脚下往相机方向拉，越远越淡
+      const refl = new THREE.Mesh(
+        new THREE.PlaneGeometry(w * 1.7, h * 3.4),
+        new THREE.MeshBasicMaterial({
+          map: neonReflTex(hex), transparent: true, opacity: 0.62,
+          blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+        }),
+      );
+      refl.rotation.x = -Math.PI / 2;
+      refl.position.set(side * (13.4 + rnd() * 1.4), 0.03, z + h * 1.6);
+      refl.renderOrder = 3;
+      scene.add(refl);
+    }
+  }
+}
+
+// ============================================================ 远山（两层硬边剪影）
+// 参考图的纵深全靠这两层：近层深紫灰、远层更淡、两层都不描边。
+function makeRidge(color, baseY, amp, z, phase, order) {
+  const pts = [];
+  const N = 56;
+  for (let i = 0; i <= N; i++) {
+    const x = -4200 + (8400 * i) / N;
+    const y = baseY
+      + Math.sin(i * 0.71 + phase) * amp
+      + Math.sin(i * 0.23 + phase * 2.1) * amp * 0.85
+      + Math.sin(i * 1.83 + phase * 0.5) * amp * 0.25;
+    pts.push(new THREE.Vector2(x, y));
+  }
+  pts.push(new THREE.Vector2(4200, -1400));
+  pts.push(new THREE.Vector2(-4200, -1400));
+  const mesh = new THREE.Mesh(
+    new THREE.ShapeGeometry(new THREE.Shape(pts)),
+    new THREE.MeshBasicMaterial({ color, fog: false }),
+  );
+  mesh.position.z = z;
+  mesh.renderOrder = order;
+  return mesh;
+}
+scene.add(makeRidge(NIGHT ? 0x3d1a58 : 0x8a5478, 210, 62, -2350, 1.7, -9));
+scene.add(makeRidge(NIGHT ? 0x1d0b2e : 0x532e5c, 130, 84, -2000, 4.2, -8));
+
+// ============================================================ 云（玫红笔刷块）
+// 参考图的云不是柔光云，是几笔横向拉长的玫红色块 —— 硬边、半透明、不描边。
+function makeCloud(w, h, color, opacity) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 128;
+  const x = c.getContext('2d');
+  x.clearRect(0, 0, 256, 128);
+  x.fillStyle = color;
+  // 三团叠在一起，边缘故意留毛糙
+  for (const [cx, cy, rw, rh] of [[128, 74, 120, 30], [92, 56, 74, 26], [172, 50, 62, 22]]) {
+    x.beginPath();
+    x.ellipse(cx, cy, rw, rh, 0, 0, Math.PI * 2);
+    x.fill();
+  }
+  for (let i = 0; i < 90; i++) {
+    const px = 20 + Math.random() * 216;
+    const py = 34 + Math.random() * 62;
+    x.beginPath();
+    x.ellipse(px, py, 6 + Math.random() * 13, 3 + Math.random() * 6, 0, 0, Math.PI * 2);
+    x.fill();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshBasicMaterial({ map: t, transparent: true, opacity, fog: false, depthWrite: false }),
+  );
+  m.renderOrder = -7;
+  return m;
+}
+for (const [x, y, z, w, h, op] of [
+  [-980, 420, -1900, 1500, 340, 0.62],
+  [340, 520, -1950, 1250, 300, 0.55],
+  [1250, 380, -1850, 1000, 260, 0.48],
+  [-250, 300, -1700, 800, 210, 0.34],
+]) {
+  const cl = makeCloud(w, h, '#e03a5a', op);
+  cl.position.set(x, y, z);
+  scene.add(cl);
+}
+// ============================================================ 棕榈（纯黑剪影）
+// 直锥拼出来的棕榈永远像伞 —— 叶子必须是**弯的**。
+// 用一条 CatmullRom 曲线扫出管状叶，半径 7.5cm，末端自然下垂。
+const palmMat = silhouetteMaterial(0x0a0810);
+function palmLeafGeo(len) {
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(len * 0.30, len * 0.22, 0),
+    new THREE.Vector3(len * 0.68, len * 0.16, 0),
+    new THREE.Vector3(len * 0.94, -len * 0.04, 0),
+    new THREE.Vector3(len * 1.02, -len * 0.30, 0),
+  ]);
+  return new THREE.TubeGeometry(curve, 8, 0.072, 3, false);
+}
+const leafGeos = [palmLeafGeo(3.6), palmLeafGeo(3.0), palmLeafGeo(2.4)];
+for (let i = 0; i < 8; i++) {
+  for (const side of [-1, 1]) {
+    if (rnd() < 0.35) continue;
+    const g = new THREE.Group();
+    const hgt = 7 + rnd() * 4;
+
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.27, hgt, 6), palmMat);
+    trunk.position.y = hgt / 2;
+    trunk.rotation.z = (rnd() - 0.5) * 0.12;
+    g.add(trunk);
+
+    const nLeaf = 16;
+    for (let k = 0; k < nLeaf; k++) {
+      const a = (k / nLeaf) * Math.PI * 2 + rnd() * 0.35;
+      // 内外两圈：外圈长叶压得低，内圈短叶翘得高 —— 棕榈树冠就是这个层次
+      const inner = k % 2 === 0;
+      const leaf = new THREE.Mesh(leafGeos[inner ? 2 : (k % 3)], palmMat);
+      leaf.rotation.order = 'YXZ';
+      leaf.position.set(Math.cos(a) * 0.30, hgt - 0.10 + (inner ? 0.34 : 0), Math.sin(a) * 0.30);
+      leaf.rotation.y = -a;
+      leaf.rotation.z = inner ? 0.62 + rnd() * 0.20 : 0.10 + rnd() * 0.18;
+      g.add(leaf);
+    }
+    g.position.set(side * (15.4 + rnd() * 1.6), 0, 4 - i * 38);
+    scene.add(g);
+  }
+}
+
+// ============================================================ 车
+const car = new THREE.Group();
+
+const paint = new ToonMaterial({
+  lit: NIGHT ? 0x8c1418 : 0xd8201e,
+  mid: NIGHT ? 0x5a0c10 : 0xa01418,
+  shade: NIGHT ? 0x320608 : 0x6e0a10,
+  flat: true, rim: NIGHT ? 0xff3a5a : 0xff6a44, rimAmount: NIGHT ? 0.34 : 0.22, rimPower: 2.4,
+});
+const glassM = new ToonMaterial({ lit: 0x1c1c26, mid: 0x121219, shade: 0x08080c, flat: true });
+const trimM  = new ToonMaterial({ lit: 0x17131a, mid: 0x0e0b12, shade: 0x080609, flat: true });
+
+const body = new THREE.Mesh(new THREE.BoxGeometry(2.02, 0.70, 4.94), paint);
+body.position.y = 0.74;
+car.add(body);
+
+const cab = new THREE.Mesh(new THREE.BoxGeometry(1.80, 0.60, 2.24), paint);
+cab.position.set(0, 1.32, 0.16);
+car.add(cab);
+
+// 车头朝 -Z（远离相机），所以**车尾在 +Z 侧**。
+// 后窗、尾灯、保险杠、车牌全部挂在 +2.4 附近，否则会被车身整个吞掉。
+const winR = new THREE.Mesh(new THREE.PlaneGeometry(1.58, 0.44), glassM);
+winR.position.set(0, 1.34, 1.26);
+winR.rotation.set(-0.20, 0, 0);
+car.add(winR);
+
+// 尾灯：自发光，ambientIntensity 归零保证它永远是最亮的那一块
+const tailM = new ToonMaterial({
+  lit: 0xff2a18, mid: 0xff2a18, shade: 0xff2a18,
+  emissive: 0xff2010, emissiveIntensity: NIGHT ? 2.6 : 1.35, ambientIntensity: 0,
+});
+for (const sd of [-1, 1]) {
+  const t = new THREE.Mesh(new THREE.BoxGeometry(0.80, 0.12, 0.05), tailM);
+  t.position.set(sd * 0.5, 0.88, 2.52);
+  car.add(t);
+}
+
+const bumper = new THREE.Mesh(new THREE.BoxGeometry(2.04, 0.24, 0.18), trimM);
+bumper.position.set(0, 0.63, 2.54);
+car.add(bumper);
+
+const plate = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.52, 0.15),
+  new ToonMaterial({ lit: 0xd8d2dc, mid: 0xd8d2dc, shade: 0xd8d2dc, ambientIntensity: 0 }),
+);
+plate.position.set(0, 0.70, 2.64);
+car.add(plate);
+
+// 车顶盖：比座舱窄 6cm、亮一档 —— 一条亮边就把"两个盒子"变成"一台车"
+const roof = new THREE.Mesh(
+  new THREE.BoxGeometry(1.66, 0.10, 2.06),
+  new ToonMaterial({ lit: 0xf04030, mid: 0xc01c20, shade: 0x8a0e14, flat: true }),
+);
+roof.position.set(0, 1.64, 0.18);
+car.add(roof);
+
+// 后视镜：两台小盒子，剪影上能立刻认出是车
+for (const sd of [-1, 1]) {
+  const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.12, 0.30), paint);
+  mirror.position.set(sd * 1.02, 1.30, 0.86);
+  car.add(mirror);
+}
+
+// 排气管：车尾左下两根，深色
+for (const sd of [-1, 1]) {
+  const pipe = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.075, 0.075, 0.22, 8),
+    new ToonMaterial({ lit: 0x2a2430, mid: 0x1c1822, shade: 0x100e14, flat: true }),
+  );
+  pipe.rotation.x = Math.PI / 2;
+  pipe.position.set(sd * 0.62, 0.42, 2.56);
+  car.add(pipe);
+}
+
+scene.add(car);
+
+// ============================================================ 渲染
+function tick() {
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+tick();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// 给截图脚本用
+window.__demo = { scene, renderer, camera, THREE };
+</script>
+</body>
+</html>

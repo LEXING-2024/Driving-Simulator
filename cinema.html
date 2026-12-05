@@ -1,0 +1,1443 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sunset Drive · 黄昏街景</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #06060a; }
+  body { font-family: "Inter", "Noto Sans SC", -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; color: #ece6dc; }
+  #scene { display: block; width: 100vw; height: 100vh; }
+
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none; z-index: 3;
+    background: radial-gradient(125% 78% at 50% 47%, rgba(0,0,0,0) 42%, rgba(0,0,0,.22) 76%, rgba(0,0,0,.60) 100%);
+  }
+  #grain {
+    position: fixed; inset: 0; pointer-events: none; z-index: 4; opacity: .045;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/></filter><rect width='160' height='160' filter='url(%23n)'/></svg>");
+    mix-blend-mode: overlay;
+  }
+  #bars { position: fixed; inset: 0; pointer-events: none; z-index: 5; display: none; }
+  #bars.on { display: block; }
+  #bars::before, #bars::after { content:""; position:absolute; left:0; right:0; height:11.8vh; background:#000; }
+  #bars::before { top:0; } #bars::after { bottom:0; }
+
+  #hud { position: fixed; top: 26px; left: 30px; z-index: 6; pointer-events: none;
+    text-shadow: 0 2px 18px rgba(0,0,0,.85); }
+  #hud .k { font-size: 9.5px; letter-spacing: .40em; color: rgba(240,232,220,.42); text-transform: uppercase; }
+  #hud .t { font-size: 26px; font-weight: 700; letter-spacing: .02em; margin-top: 6px; }
+  #hud .m { font-size: 10.5px; color: rgba(240,232,220,.46); margin-top: 8px;
+    font-variant-numeric: tabular-nums; letter-spacing: .10em; }
+
+  #tip { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 6;
+    display: flex; gap: 22px; font-size: 10.5px; letter-spacing: .08em; color: rgba(240,232,220,.34);
+    pointer-events: none; white-space: nowrap; }
+  #tip b { color: rgba(255,226,190,.8); font-weight: 600; }
+
+  #loading { position: fixed; inset: 0; z-index: 10; background: #07060a;
+    display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 18px;
+    transition: opacity .9s ease; }
+  #loading.done { opacity: 0; pointer-events: none; }
+  #loading .a { font-size: 10px; letter-spacing: .42em; color: rgba(255,206,158,.75); text-transform: uppercase; }
+  #loading .b { width: 200px; height: 1px; background: rgba(255,255,255,.1); overflow: hidden; }
+  #loading .b i { display: block; height: 100%; width: 100%; transform-origin: left;
+    background: linear-gradient(90deg,#ff7a3a,#ffd3a2); animation: grow 1.2s cubic-bezier(.4,0,.2,1) forwards; }
+  @keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="vignette"></div>
+<div id="grain"></div>
+<div id="bars"></div>
+
+<div id="hud">
+  <div class="k">Sunset Drive</div>
+  <div class="t">西湾大道</div>
+  <div class="m" id="meta">黄昏 18:47</div>
+</div>
+
+<div id="tip">
+  <span><b>拖拽</b> 环视</span>
+  <span><b>滚轮</b> 推拉</span>
+  <span><b>1 / 2 / 3</b> 时段</span>
+  <span><b>F</b> 遮幅</span>
+  <span><b>P</b> 截图</span>
+</div>
+
+<div id="loading">
+  <div class="a">Building the street</div>
+  <div class="b"><i></i></div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://fastly.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+    "three/addons/": "https://fastly.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+// ============================================================ 常量
+const ROAD_W = 25;
+const SIDEWALK = 7;
+const LANE_W = 3.6;
+const ROAD_LEN = 1200;
+const LAMP_STEP = 40;
+
+const PAL = {
+  day:   { top: 0x245f9e, hor: 0xcfdfe8, sun: 0xfff2d8, fog: 0xbcd0dd, expo: 1.02, hemi: 0x8fb4dd, ground: 0x6b5a44, amb: 0.32, sunI: 2.7, hemiI: 1.10 },
+  dusk:  { top: 0x3a1533, hor: 0xff7a38, sun: 0xffd8a8, fog: 0x7d4a5c, expo: 0.99, hemi: 0x8898b8, ground: 0x3a3040, amb: 0.20, sunI: 3.4, hemiI: 1.05 },
+  night: { top: 0x02040c, hor: 0x18202f, sun: 0x90abd8, fog: 0x080d16, expo: 1.06, hemi: 0x1e2a40, ground: 0x080706, amb: 0.14, sunI: 0.35, hemiI: 0.50 },
+};
+
+// ============================================================ 渲染器
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(1.75, window.devicePixelRatio || 1));
+renderer.setSize(innerWidth, innerHeight, false);
+renderer.shadowMap.enabled = false;               // 逆光场景用假 AO，省 3–5ms
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.15, 9000);
+
+// ============================================================ 后处理：一层 Bloom
+// 太阳、路灯、尾灯要"过曝化开"才像黄昏，这是把网页 demo 拉成游戏画面最便宜的一步。
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(
+  new THREE.Vector2(innerWidth, innerHeight),
+  0.13,   // strength
+  0.34,   // radius
+  1.65,   // threshold
+);
+// 平涂风不需要泛光：Bloom 的柔和光晕被量化切成同心环，是这个风格的头号杀手。
+// 太阳、尾灯靠"直接画成纯色圆盘/方块"来表现，不靠溢光。
+bloom.enabled = false;
+composer.addPass(new OutputPass());
+
+// ============================================================ 矢量平涂（GTA 插画风）
+// 核心只有一步：把连续色调压成有限色阶。压完"写实感"立刻掉一半，
+// 剩下的靠天空硬边和剪影补。uLevels 越小越像插画，8 是"还认得出是照片"的极限。
+const PosterizePass = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uLevels: { value: 9.0 } },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+  `,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tDiffuse;
+    uniform float uLevels;
+    varying vec2 vUv;
+    void main() {
+      vec4 c = texture2D(tDiffuse, vUv);
+      // 按亮度量化、色相保住：直接对 rgb 取整会把橙色天空切成一块块脏斑
+      float l = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+      float lq = floor(l * uLevels + 0.5) / uLevels;
+      vec3 q = c.rgb * (lq / max(l, 0.0001));
+      // 稍微提一点饱和，平涂风靠颜色撑，量化会顺手把饱和度压掉
+      float g = dot(q, vec3(0.299, 0.587, 0.114));
+      q = mix(vec3(g), q, 1.18);
+      gl_FragColor = vec4(clamp(q, 0.0, 1.0), c.a);
+    }
+  `,
+});
+composer.addPass(PosterizePass);
+
+// 低配开关：地址栏加 ?low=1 关泛光 + 降分辨率缩放，核显上直接换回 20+ 帧
+const QS = new URLSearchParams(location.search);
+const LOW = QS.get('low') === '1';
+if (LOW) {
+  bloom.enabled = false;
+  renderer.setPixelRatio(1);
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+}
+
+// ============================================================ Canvas 工具
+function cv(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return { c, x: c.getContext('2d') }; }
+function tex(c, rx = 1, ry = 1, aniso = 8) {
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(rx, ry);
+  t.anisotropy = Math.min(aniso, renderer.capabilities.getMaxAnisotropy());
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+function rnd(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+
+// ------------------------------ 路面
+function makeRoadTexture() {
+  const W = 1024, H = 512;
+  const { c, x } = cv(W, H);
+  const px = W / ROAD_W, py = H / 9;
+
+  x.fillStyle = '#232427';
+  x.fillRect(0, 0, W, H);
+  // 颗粒
+  for (let i = 0; i < 30000; i++) {
+    const g = 26 + Math.random() * 30;
+    x.fillStyle = `rgba(${g + 6},${g + 7},${g + 10},${0.18 + Math.random() * 0.42})`;
+    x.fillRect(Math.random() * W, Math.random() * H, 1 + Math.random() * 2, 1 + Math.random() * 2);
+  }
+  // 补丁与接缝（老沥青）
+  for (let i = 0; i < 14; i++) {
+    x.fillStyle = `rgba(0,0,0,${0.05 + Math.random() * 0.08})`;
+    x.fillRect(Math.random() * W, Math.random() * H, 40 + Math.random() * 160, 30 + Math.random() * 120);
+  }
+  const cx = W / 2;
+  // 中央双黄线（细）
+  x.fillStyle = 'rgba(226,178,64,0.94)';
+  x.fillRect(cx - 0.26 * px, 0, 0.11 * px, H);
+  x.fillRect(cx + 0.15 * px, 0, 0.11 * px, H);
+  // 车道白线
+  for (const side of [-1, 1]) {
+    for (let i = 1; i <= 2; i++) {
+      const lx = cx + side * i * LANE_W * px;
+      x.fillStyle = 'rgba(232,230,222,0.90)';
+      x.fillRect(lx - 0.055 * px, 0, 0.11 * px, (4.2 / 9) * H);
+    }
+    const ex = cx + side * (ROAD_W / 2 - 0.62) * px;
+    x.fillStyle = 'rgba(232,230,222,0.86)';
+    x.fillRect(ex - 0.055 * px, 0, 0.11 * px, H);
+  }
+  // 磨损
+  x.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 1400; i++) {
+    x.fillStyle = `rgba(0,0,0,${Math.random() * 0.55})`;
+    x.beginPath(); x.arc(Math.random() * W, Math.random() * H, Math.random() * 6, 0, 6.283); x.fill();
+  }
+  x.globalCompositeOperation = 'source-over';
+  return c;
+}
+
+function makeRoadRough() {
+  const W = 512, H = 512;
+  const { c, x } = cv(W, H);
+  x.fillStyle = '#787878';
+  x.fillRect(0, 0, W, H);
+  // 水洼：粗糙度低 → 反射强
+  for (let i = 0; i < 90; i++) {
+    const px = Math.random() * W, py = Math.random() * H, r = 20 + Math.random() * 90;
+    const g = x.createRadialGradient(px, py, 0, px, py, r);
+    g.addColorStop(0, 'rgba(12,12,12,0.72)');
+    g.addColorStop(0.6, 'rgba(30,30,30,0.30)');
+    g.addColorStop(1, 'rgba(30,30,30,0)');
+    x.fillStyle = g;
+    x.beginPath(); x.arc(px, py, r, 0, 6.283); x.fill();
+  }
+  return c;
+}
+
+// ------------------------------ 立面
+function makeFacade(seed, floors, bays) {
+  const W = 512, H = 512;
+  const { c, x } = cv(W, H);
+  const R = rnd(seed);
+
+  // 米白 / 浅灰 / 淡黄三种墙色
+  const pick = R();
+  const wall = pick < 0.5 ? [206, 198, 182] : pick < 0.8 ? [190, 186, 176] : [212, 200, 176];
+  const jitter = 0.92 + R() * 0.12;
+  x.fillStyle = `rgb(${Math.round(wall[0] * jitter)},${Math.round(wall[1] * jitter)},${Math.round(wall[2] * jitter)})`;
+  x.fillRect(0, 0, W, H);
+
+  // 水泥斑
+  for (let i = 0; i < 900; i++) {
+    x.fillStyle = `rgba(0,0,0,${Math.random() * 0.035})`;
+    x.fillRect(Math.random() * W, Math.random() * H, 6 + Math.random() * 40, 6 + Math.random() * 40);
+  }
+
+  const fh = H / floors, bw = W / bays;
+
+  for (let f = 0; f < floors; f++) {
+    const y0 = f * fh;
+    // 窗台横线
+    x.fillStyle = 'rgba(0,0,0,0.10)';
+    x.fillRect(0, y0 + fh - 3, W, 3);
+    x.fillStyle = 'rgba(255,255,255,0.28)';
+    x.fillRect(0, y0 + fh - 4, W, 1);
+
+    for (let b = 0; b < bays; b++) {
+      const x0 = b * bw;
+      const ww = bw * (0.40 + R() * 0.10);
+      const wh = fh * (0.44 + R() * 0.10);
+      const wx = x0 + (bw - ww) / 2;
+      const wy = y0 + fh * 0.20;
+
+      // 窗洞凹进
+      x.fillStyle = 'rgba(0,0,0,0.26)';
+      x.fillRect(wx - 5, wy - 5, ww + 10, wh + 10);
+
+      const lit = R() < 0.30;
+      const g = x.createLinearGradient(wx, wy, wx + ww * 0.5, wy + wh);
+      if (lit) {
+        g.addColorStop(0, 'rgba(255,214,158,0.96)');
+        g.addColorStop(0.55, 'rgba(255,176,96,0.90)');
+        g.addColorStop(1, 'rgba(196,112,54,0.86)');
+      } else {
+        const d = 30 + R() * 26;
+        g.addColorStop(0, `rgb(${d + 30},${d + 34},${d + 46})`);
+        g.addColorStop(0.6, `rgb(${d + 6},${d + 10},${d + 20})`);
+        g.addColorStop(1, `rgb(${d - 6},${d - 2},${d + 10})`);
+      }
+      x.fillStyle = g;
+      x.fillRect(wx, wy, ww, wh);
+
+      // 竖梃
+      x.fillStyle = 'rgba(245,242,235,0.72)';
+      x.fillRect(wx + ww / 2 - 1, wy, 2, wh);
+      // 玻璃斜高光
+      x.fillStyle = 'rgba(255,255,255,0.16)';
+      x.beginPath();
+      x.moveTo(wx, wy + wh);
+      x.lineTo(wx + ww * 0.52, wy);
+      x.lineTo(wx + ww * 0.72, wy);
+      x.lineTo(wx + ww * 0.18, wy + wh);
+      x.closePath(); x.fill();
+
+      // 空调外机（局部）
+      if (R() < 0.16) {
+        x.fillStyle = 'rgba(180,178,172,0.85)';
+        x.fillRect(wx + ww + 6, wy + wh * 0.36, bw * 0.20, fh * 0.24);
+        x.fillStyle = 'rgba(0,0,0,0.22)';
+        x.fillRect(wx + ww + 7, wy + wh * 0.38, bw * 0.18, fh * 0.05);
+      }
+    }
+  }
+  // 顶部檐口
+  x.fillStyle = 'rgba(255,255,255,0.22)';
+  x.fillRect(0, 0, W, 3);
+  return c;
+}
+
+// ------------------------------ 商铺
+function makeShops(seed) {
+  const W = 512, H = 128;
+  const { c, x } = cv(W, H);
+  const R = rnd(seed);
+  x.fillStyle = '#221e1a';
+  x.fillRect(0, 0, W, H);
+
+  let i = 0;
+  while (i < W) {
+    const w = 46 + R() * 66;
+    const warm = R() < 0.72;
+    // 招牌
+    x.fillStyle = `rgb(${Math.round(24 + R() * 40)},${Math.round(20 + R() * 26)},${Math.round(18 + R() * 20)})`;
+    x.fillRect(i + 2, 3, w - 4, 20);
+    x.fillStyle = warm ? `rgba(255,${Math.round(196 + R() * 40)},${Math.round(130 + R() * 40)},0.92)` : 'rgba(150,205,225,0.72)';
+    x.fillRect(i + 10, 9, Math.max(14, w * 0.36), 8);
+    // 橱窗
+    const grd = x.createLinearGradient(i, 24, i, H);
+    if (warm) {
+      grd.addColorStop(0, `rgba(255,${Math.round(206 + R() * 30)},${Math.round(146 + R() * 30)},0.95)`);
+      grd.addColorStop(1, 'rgba(206,126,66,0.90)');
+    } else {
+      grd.addColorStop(0, 'rgba(120,146,158,0.62)');
+      grd.addColorStop(1, 'rgba(70,92,104,0.55)');
+    }
+    x.fillStyle = grd;
+    x.fillRect(i + 5, 26, w - 10, H - 30);
+    // 玻璃反光
+    x.fillStyle = 'rgba(255,255,255,0.14)';
+    x.beginPath();
+    x.moveTo(i + 6, H); x.lineTo(i + w * 0.5, 26); x.lineTo(i + w * 0.72, 26); x.lineTo(i + 6 + w * 0.22, H);
+    x.closePath(); x.fill();
+    // 立柱
+    x.fillStyle = '#191512';
+    x.fillRect(i, 0, 4, H);
+    i += w;
+  }
+  return c;
+}
+
+// ------------------------------ 光斑
+function makeGlow() {
+  const S = 128;
+  const { c, x } = cv(S, S);
+  const g = x.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+  g.addColorStop(0.00, 'rgba(255,236,206,1)');
+  g.addColorStop(0.10, 'rgba(255,208,150,0.92)');
+  g.addColorStop(0.30, 'rgba(255,168,96,0.42)');
+  g.addColorStop(0.62, 'rgba(255,132,62,0.10)');
+  g.addColorStop(1.00, 'rgba(255,120,50,0)');
+  x.fillStyle = g;
+  x.fillRect(0, 0, S, S);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+// ------------------------------ 接地阴影
+function makeContactShadow() {
+  const S = 256;
+  const { c, x } = cv(S, S);
+  const g = x.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+  g.addColorStop(0, 'rgba(0,0,0,0.92)');
+  g.addColorStop(0.35, 'rgba(0,0,0,0.62)');
+  g.addColorStop(0.68, 'rgba(0,0,0,0.20)');
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  x.fillStyle = g;
+  x.fillRect(0, 0, S, S);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+// ------------------------------ equirect 天空（环境反射）
+function makeSkyEquirect(sunDir) {
+  const W = 2048, H = 1024;
+  const { c, x } = cv(W, H);
+  const g = x.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0.00, '#1a1236');
+  g.addColorStop(0.26, '#4a2b5e');
+  g.addColorStop(0.40, '#8e3f52');
+  g.addColorStop(0.475, '#ff6a2a');
+  g.addColorStop(0.505, '#ffb877');
+  g.addColorStop(0.53, '#c98a68');
+  g.addColorStop(0.60, '#5a3f3a');
+  g.addColorStop(1.00, '#1a1414');
+  x.fillStyle = g;
+  x.fillRect(0, 0, W, H);
+
+  const u = (Math.atan2(sunDir.x, sunDir.z) / (Math.PI * 2) + 0.5) * W;
+  const v = (Math.acos(THREE.MathUtils.clamp(sunDir.y, -1, 1)) / Math.PI) * H;
+  for (const [r, a] of [[420, 0.30], [180, 0.55], [70, 0.95]]) {
+    const rg = x.createRadialGradient(u, v, 0, u, v, r);
+    rg.addColorStop(0, `rgba(255,248,228,${a})`);
+    rg.addColorStop(0.4, `rgba(255,214,152,${a * 0.55})`);
+    rg.addColorStop(1, 'rgba(255,150,70,0)');
+    x.fillStyle = rg;
+    x.fillRect(0, 0, W, H);
+  }
+  return c;
+}
+
+// ============================================================ 天空
+const SUN_DIR = new THREE.Vector3(0.10, 0.128, -0.986).normalize();
+
+const skyUniforms = {
+  uSunDir:   { value: SUN_DIR.clone() },
+  uTop:      { value: new THREE.Color(PAL.dusk.top) },
+  uHorizon:  { value: new THREE.Color(PAL.dusk.hor) },
+  uSunColor: { value: new THREE.Color(PAL.dusk.sun) },
+  uTime:     { value: 0 },
+  uMode:     { value: 1 },
+};
+
+const skyMat = new THREE.ShaderMaterial({
+  uniforms: skyUniforms,
+  side: THREE.BackSide,
+  depthWrite: false,
+  fog: false,
+  vertexShader: `
+    varying vec3 vDir;
+    void main() {
+      vDir = normalize(position);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    precision highp float;
+    varying vec3 vDir;
+    uniform vec3 uSunDir, uTop, uHorizon, uSunColor;
+    uniform float uTime, uMode;
+
+    float hash(vec2 p) { p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 19.19); return fract(p.x * p.y); }
+    float noise(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1,0)), f.x),
+                 mix(hash(i + vec2(0,1)), hash(i + vec2(1,1)), f.x), f.y);
+    }
+    float fbm(vec2 p) {
+      float s = 0.0, a = 0.52;
+      for (int i = 0; i < 5; i++) { s += noise(p) * a; p = p * 2.02 + 7.3; a *= 0.5; }
+      return s;
+    }
+    float fbm3(vec2 p) {
+      float s = 0.0, a = 0.55;
+      for (int i = 0; i < 3; i++) { s += noise(p) * a; p = p * 2.05 + 3.1; a *= 0.5; }
+      return s;
+    }
+
+    void main() {
+      vec3 d = normalize(vDir);
+      float h = d.y;
+      vec3 sd = normalize(uSunDir);
+      float sunDot = max(dot(d, sd), 0.0);
+      float isNight = step(1.5, uMode);
+      float isDay   = step(uMode, 0.5);
+
+      // ---------- 天空底色：五段渐变，黄昏时暖带铺到 32°
+      float warmTop = mix(mix(0.30, 0.44, step(0.5, uMode)), 0.16, isNight);
+      float t = smoothstep(-0.015, warmTop, h);
+      vec3 col = mix(uHorizon, uTop, t);
+
+      // 高空二次加深（紫到近黑）
+      col = mix(col, uTop * 0.55, smoothstep(0.42, 1.0, h) * mix(0.85, 0.35, isDay));
+
+      // ---------- 米氏散射：贴地一圈暖雾
+      float dhL = length(d.xz);
+      vec2 sh = normalize(sd.xz + vec2(1e-5));
+      float azim = dhL > 1e-4 ? max(dot(d.xz / dhL, sh), 0.0) : 0.5;
+      float haze = pow(1.0 - clamp(h, 0.0, 1.0), 6.0);
+      float warm = haze * (0.26 + 0.74 * pow(azim, 2.2)) * (0.30 + 0.70 * clamp(sunDot * 2.6, 0.0, 1.0));
+      // 混回地平线色而不是太阳色，否则整圈天边会被冲成米白，橙色就没了
+      // 太阳正对的那一小片单独换回金色，否则日轮周围会留一圈脏灰
+      vec3 hazeCol = mix(uHorizon * 1.18, uSunColor * 1.55, pow(clamp(sunDot, 0.0, 1.0), 3.0));
+      col = mix(col, hazeCol, warm * mix(0.30, 0.05, isNight));
+
+      // ---------- 太阳
+      float sunDisk = smoothstep(0.99930, 0.99950, sunDot);
+      col += uSunColor * pow(sunDot, 12.0) * 0.085;
+      col += uSunColor * pow(sunDot, 55.0) * 0.34;
+      col += uSunColor * pow(sunDot, 260.0) * 1.70;
+      col += vec3(1.0, 0.97, 0.88) * sunDisk * mix(11.0, 1.4, isNight);
+      // 太阳外围的横向拉丝
+      col += uSunColor * pow(sunDot, 20.0) * pow(max(1.0 - abs(h - sd.y) * 4.2, 0.0), 2.0) * 0.55;
+
+      // ---------- 云
+      if (h > -0.03) {
+        // 天顶平面投影：云层像一块盖在城市上方的厚毯
+        vec2 uv = d.xz / (max(h, 0.0) + 0.30);
+        uv *= 1.15;
+
+        float warp = fbm3(uv * 0.75 + vec2(uTime * 0.004, uTime * 0.0018));
+        vec2 q = uv + vec2(warp, warp * 0.62) * 0.85 - vec2(uTime * 0.0022, 0.0);
+
+        // 横向拉长：参考图的云是"一道一道"的，圆形 fbm 出来的是"一座一座"的山
+        float n1 = fbm(q * vec2(0.78, 1.85));
+        float n2 = fbm(q * vec2(2.4, 5.4) + 19.7);
+        float n3 = noise(q * 13.0);
+        float dens = n1 * 0.60 + n2 * 0.30 + n3 * 0.10;
+
+        // 主体云层
+        // 区间收窄 = 云的边缘从"雾"变成"色块"。平涂风里云是**形态**不是纹理，
+        // 宽区间会得到一团糊，窄区间才会出现参考图那种一条一条的笔刷边。
+        float cloud = smoothstep(0.468, 0.507, dens);
+        // 高空再叠一层薄云
+        float high = smoothstep(0.545, 0.585, fbm(q * 0.55 + 41.0)) * smoothstep(0.30, 0.66, h) * 0.62;
+        cloud = clamp(cloud + high, 0.0, 1.0);
+
+        // 地平线附近淡出，避免一条硬边
+        cloud *= smoothstep(-0.02, 0.055, h);
+
+        // 太阳把正对面烧出一个洞：参考图太阳是被云环抱、而不是被盖住
+        float hole = smoothstep(0.55, 1.0, sunDot);
+        cloud *= mix(1.0, 0.10, hole);
+
+        // 伪体积：向后偏一点再采一次，差值当自阴影
+        float back = smoothstep(0.468, 0.507, fbm((q + vec2(0.42, -0.30)) * vec2(0.78, 1.85)));
+        float thick = clamp(1.0 - (dens - back) * 2.6, 0.0, 1.0);
+
+        float lit = pow(clamp(sunDot * 1.15, 0.0, 1.0), 1.35);
+        float rim = pow(clamp(sunDot, 0.0, 1.0), 22.0);
+
+        vec3 cLow  = mix(vec3(0.34, 0.11, 0.20), vec3(1.00, 0.44, 0.50), lit);
+        vec3 cHigh = mix(vec3(0.20, 0.07, 0.30), vec3(0.86, 0.22, 0.50), lit * 0.85);
+        vec3 cloudCol = mix(cLow, cHigh, smoothstep(0.02, 0.42, h));
+
+        // 厚度压暗
+        cloudCol *= mix(1.0, 0.62, thick * 0.85);
+        // 太阳把云的边缘烧穿
+        cloudCol += vec3(1.0, 0.72, 0.42) * rim * 5.0;
+        cloudCol = mix(cloudCol, uSunColor * 1.5, rim * 0.62);
+        // 迎光面整体提亮
+        cloudCol += uSunColor * pow(clamp(sunDot * 1.3, 0.0, 1.0), 3.0) * 0.55;
+
+        if (isNight > 0.5) {
+          cloudCol = mix(vec3(0.014, 0.017, 0.030), vec3(0.10, 0.115, 0.16), lit * 0.5 + 0.3);
+        } else if (isDay > 0.5) {
+          cloudCol = mix(vec3(0.72, 0.78, 0.90), vec3(1.00, 1.00, 0.99), 0.45 + 0.55 * lit);
+          cloudCol *= mix(0.80, 1.0, 1.0 - thick * 0.5);
+        }
+
+        col = mix(col, cloudCol, cloud * mix(0.90, 0.66, isDay));
+      }
+
+      // ---------- 远山剪影（贴地的一道山脊）
+      float az = atan(d.x, -d.z);
+      float ridge = 0.008
+        + 0.017 * smoothstep(-0.5, 0.7, sin(az * 2.1 + 1.9))
+        + 0.011 * smoothstep(-0.4, 0.8, sin(az * 4.7 + 0.4))
+        + 0.007 * smoothstep(-0.3, 0.9, sin(az * 9.3 + 2.4));
+      if (d.y < ridge && d.y > -0.06) {
+        float k = smoothstep(-0.02, ridge, d.y);
+        vec3 rc = mix(uTop * 0.65, uHorizon * 0.42, 0.55);
+        col = mix(rc, col, k * 0.45);
+      }
+
+      // ---------- 星空
+      if (isNight > 0.5) {
+        vec2 sp = d.xz * 500.0;
+        float st = step(0.9972, hash(floor(sp)));
+        col += vec3(0.9, 0.94, 1.0) * st * smoothstep(0.04, 0.30, h) * 0.9;
+      }
+
+      // 地平线以下压暗
+      col = mix(col, vec3(0.035, 0.032, 0.038), smoothstep(0.002, -0.075, h));
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+
+const sky = new THREE.Mesh(new THREE.SphereGeometry(4200, 48, 30), skyMat);
+sky.frustumCulled = false;
+sky.renderOrder = -10;
+scene.add(sky);
+
+// ============================================================ 光照
+const sun = new THREE.DirectionalLight(0xffc08a, PAL.dusk.sunI);
+sun.position.copy(SUN_DIR).multiplyScalar(200);
+scene.add(sun, sun.target);
+
+const hemi = new THREE.HemisphereLight(0x8898c0, 0x6d4630, 1.05);
+scene.add(hemi);
+
+const ambient = new THREE.AmbientLight(0xb8c0d0, 0.16);
+scene.add(ambient);
+
+// 电影补光：只照车，别把整条街都提亮
+const fill = new THREE.DirectionalLight(0xffc498, 0.60);
+fill.position.set(2.2, 4.2, 14);
+fill.layers.set(1);
+scene.add(fill, fill.target);
+fill.target.position.set(0, 1.0, 0);
+
+// 顶部补光：模拟整片黄昏天空压在车顶上，车漆的高光全靠它
+const topFill = new THREE.DirectionalLight(0xffb98a, 0.10);
+topFill.position.set(-1.5, 12, 2);
+topFill.layers.set(1);
+scene.add(topFill, topFill.target);
+topFill.target.position.set(0, 0.9, 0);
+
+scene.fog = new THREE.Fog(0xa06a52, 260, 820);
+
+// ============================================================ 环境反射
+let envRT = null;
+function applyEnvironment() {
+  if (envRT) envRT.dispose();
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const eq = tex(makeSkyEquirect(skyUniforms.uSunDir.value), 1, 1, 1);
+  eq.mapping = THREE.EquirectangularReflectionMapping;
+  envRT = pmrem.fromEquirectangular(eq);
+  scene.environment = envRT.texture;
+  scene.environmentIntensity = 1.15;
+  eq.dispose();
+  pmrem.dispose();
+}
+applyEnvironment();
+
+// ============================================================ AI 材质（细节层）
+// 贴图只管"质感"，不管"结构"：车道线、窗洞、分格仍然由程序化贴图和几何负责。
+// AI 图在这里的角色是 bumpMap / roughnessMap —— 提供砂粒、裂纹、雨渍这些没有特征点的噪声。
+const TEX_BASE = location.protocol === 'file:' ? './public/tex/' : '/tex/';
+const texLoader = new THREE.TextureLoader();
+function loadDetail(name, rx, ry, srgb) {
+  const t = texLoader.load(TEX_BASE + name);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(rx, ry);
+  t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const asphaltDetail = loadDetail('asphalt.jpg', ROAD_W / 6, ROAD_LEN / 6, false);
+const wallDetail = loadDetail('wall.jpg', 1, 1, false);
+
+// ============================================================ 路面
+const roadTex = tex(makeRoadTexture(), 1, ROAD_LEN / 9, 16);
+const roadRough = tex(makeRoadRough(), 4, 44, 8);
+const roadMat = new THREE.MeshStandardMaterial({
+  map: roadTex,
+  roughnessMap: roadRough,
+  bumpMap: asphaltDetail,
+  bumpScale: 0.045,
+  roughness: 0.72,
+  metalness: 0.02,
+  envMapIntensity: 0.10,
+  color: 0x4a4358,
+});
+const road = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_W, ROAD_LEN), roadMat);
+road.rotation.x = -Math.PI / 2;
+road.position.set(0, 0, -ROAD_LEN / 2 + 40);
+scene.add(road);
+
+// 路缘 + 人行道
+const curbMat = new THREE.MeshStandardMaterial({ color: 0x77726a, roughness: 0.88 });
+const walkMat = new THREE.MeshStandardMaterial({ color: 0x4e4a45, roughness: 0.94 });
+for (const side of [-1, 1]) {
+  const curb = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.15, ROAD_LEN), curbMat);
+  curb.position.set(side * (ROAD_W / 2 + 0.13), 0.075, -ROAD_LEN / 2 + 40);
+  scene.add(curb);
+
+  const walk = new THREE.Mesh(new THREE.PlaneGeometry(SIDEWALK, ROAD_LEN), walkMat);
+  walk.rotation.x = -Math.PI / 2;
+  walk.position.set(side * (ROAD_W / 2 + SIDEWALK / 2), 0.148, -ROAD_LEN / 2 + 40);
+  scene.add(walk);
+}
+
+// 地面
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(3000, 3000),
+  new THREE.MeshStandardMaterial({ color: 0x2b2a24, roughness: 1.0 }),
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.03;
+scene.add(ground);
+
+// ============================================================ 建筑（合并批）
+const facadeMats = [];
+const facadeTexes = [];
+for (let i = 0; i < 7; i++) {
+  const floors = 4 + (i % 4);
+  const bays = 6 + (i % 3) * 2;
+  const c = makeFacade(1300 + i * 53, floors, bays);
+  facadeTexes.push(c);
+    const ft = tex(c, 1, 1, 8);
+  facadeMats.push(new THREE.MeshStandardMaterial({
+    map: ft,
+    // 插画风里墙面的颜色是"设计"出来的，不是"算"出来的。
+    // 加一层自发光，楼面就锁在米黄，不会被打光染成粉棕。
+    emissive: 0xffffff,
+    emissiveMap: ft,
+    emissiveIntensity: 0.30,
+    roughness: 0.90,
+    metalness: 0.02,
+    envMapIntensity: 0.30,
+    bumpMap: wallDetail,
+    bumpScale: 0.028,
+  }));
+}
+
+const shopMats = [];
+for (let i = 0; i < 4; i++) {
+  const c = makeShops(2400 + i * 71);
+  const m = tex(c, 1, 1, 8);
+  shopMats.push(new THREE.MeshStandardMaterial({
+    map: m,
+    emissive: 0xffa860,
+    emissiveMap: m,
+    emissiveIntensity: 0.50,
+    roughness: 0.72,
+  }));
+}
+
+// 每个材质一个批
+const batches = facadeMats.map(() => []);
+const shopBatches = shopMats.map(() => []);
+const trimBatch = [];
+const R = rnd(99);
+
+let z = 34;
+while (z > -ROAD_LEN + 120) {
+  const segW = 12 + R() * 14;
+  const gap = 1.2 + R() * 5.5;
+
+  for (const side of [-1, 1]) {
+    if (side === 1 && R() < 0.10) continue;
+
+    const d = 14 + R() * 8;
+    const w = segW * (0.88 + R() * 0.3);
+    const h = (3 + R() * 4.4) * 3.15;                 // 3~7 层
+    const mi = Math.floor(R() * facadeMats.length);
+
+    const bg = new THREE.BoxGeometry(d, h, w);
+    // 立面 UV 按真实尺寸走：横向每 4m 一个 bay，纵向每层 3.15m
+    const uvA = bg.attributes.uv;
+    for (let i = 0; i < uvA.count; i++) {
+      uvA.setXY(i, uvA.getX(i) * (w / 16), uvA.getY(i) * (h / 19));
+    }
+    const x = side * (ROAD_W / 2 + SIDEWALK + 1.0 + d / 2 + R() * 3);
+    bg.translate(x, h / 2, z - w / 2);
+    batches[mi].push(bg);
+
+    // 商铺带（贴在临街面）
+    const shopW = w;
+    const sg = new THREE.PlaneGeometry(shopW, 4.4);
+    const suv = sg.attributes.uv;
+    for (let i = 0; i < suv.count; i++) suv.setX(i, suv.getX(i) * (shopW / 14));
+    sg.rotateY(side > 0 ? -Math.PI / 2 : Math.PI / 2);
+    sg.translate(x - side * (d / 2 + 0.05), 2.2, z - w / 2);
+    shopBatches[Math.floor(R() * shopMats.length)].push(sg);
+
+    // 女儿墙
+    const pg = new THREE.BoxGeometry(d + 0.4, 0.5, w + 0.4);
+    pg.translate(x, h + 0.15, z - w / 2);
+    trimBatch.push(pg);
+  }
+  z -= segW + gap;
+}
+
+for (let i = 0; i < batches.length; i++) {
+  if (!batches[i].length) continue;
+  const m = new THREE.Mesh(mergeGeometries(batches[i], false), facadeMats[i]);
+  scene.add(m);
+}
+for (let i = 0; i < shopBatches.length; i++) {
+  if (!shopBatches[i].length) continue;
+  const m = new THREE.Mesh(mergeGeometries(shopBatches[i], false), shopMats[i]);
+  scene.add(m);
+}
+{
+  const m = new THREE.Mesh(
+    mergeGeometries(trimBatch, false),
+    new THREE.MeshStandardMaterial({ color: 0x8a8378, roughness: 0.92 }),
+  );
+  scene.add(m);
+}
+
+// ============================================================ 路灯（合并）
+const glowTex = makeGlow();
+const poleMat = new THREE.MeshStandardMaterial({ color: 0x232326, roughness: 0.55, metalness: 0.75, envMapIntensity: 0.9 });
+const headMat = new THREE.MeshStandardMaterial({ color: 0x121214, roughness: 0.4, metalness: 0.85 });
+
+const poleGeo = new THREE.CylinderGeometry(0.085, 0.125, 8.6, 7);
+const armGeo = new THREE.BoxGeometry(1.75, 0.09, 0.11);
+const headGeo = new THREE.BoxGeometry(0.62, 0.13, 0.24);
+
+const poleBatch = [], armBatch = [], headBatch = [];
+const lampPositions = [];
+
+for (let i = 0; i < Math.floor(ROAD_LEN / LAMP_STEP); i++) {
+  const lz = 30 - i * LAMP_STEP;
+  for (const side of [-1, 1]) {
+    const x = side * (ROAD_W / 2 + 1.30);
+
+    const p = poleGeo.clone();
+    p.translate(x, 4.3, lz);
+    poleBatch.push(p);
+
+    const a = armGeo.clone();
+    a.translate(x - side * 0.86, 8.56, lz);
+    armBatch.push(a);
+
+    const hd = headGeo.clone();
+    hd.translate(x - side * 1.64, 8.48, lz);
+    headBatch.push(hd);
+
+    lampPositions.push(x - side * 1.64, 8.44, lz);
+  }
+}
+scene.add(new THREE.Mesh(mergeGeometries(poleBatch, false), poleMat));
+scene.add(new THREE.Mesh(mergeGeometries(armBatch, false), poleMat));
+scene.add(new THREE.Mesh(mergeGeometries(headBatch, false), headMat));
+
+// 灯的光斑：一个 Points 搞定全部
+{
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(lampPositions, 3));
+  const m = new THREE.PointsMaterial({
+    map: glowTex, color: 0xffc07a, size: 4.6, sizeAttenuation: true,
+    transparent: true, opacity: 0.80, blending: THREE.AdditiveBlending,
+    depthWrite: false, fog: true,
+  });
+  const pts = new THREE.Points(g, m);
+  pts.frustumCulled = false;
+  scene.add(pts);
+}
+
+// 灯柱接地阴影
+{
+  const geo = [];
+  for (let i = 0; i < lampPositions.length; i += 3) {
+    const px = lampPositions[i], pz = lampPositions[i + 2];
+    const g = new THREE.PlaneGeometry(1.6, 1.6);
+    g.rotateX(-Math.PI / 2);
+    g.translate(px, 0.155, pz);
+    geo.push(g);
+  }
+  const t = makeContactShadow();
+  const m = new THREE.MeshBasicMaterial({ map: t, transparent: true, opacity: 0.5, depthWrite: false, color: 0x000000 });
+  scene.add(new THREE.Mesh(mergeGeometries(geo, false), m));
+}
+
+// ============================================================ 棕榈树（合并）
+function palmGeo(seed) {
+  const R = rnd(seed);
+  const trunk = [];
+  const leaves = [];
+  const h = 7.0 + R() * 4.0;
+  const seg = 7;
+  let px = 0, py = 0;
+  const lean = (R() - 0.5) * 0.55 + 0.10;
+
+  for (let i = 0; i < seg; i++) {
+    const t = i / seg;
+    const r = 0.185 - t * 0.075;
+    const piece = new THREE.CylinderGeometry(r * 0.94, r, h / seg, 6);
+    const ang = lean * t * 1.5;
+    const nx = px + Math.sin(ang) * (h / seg);
+    const ny = py + Math.cos(ang * 0.4) * (h / seg);
+    piece.rotateZ(-ang);
+    piece.translate(nx, ny, 0);
+    trunk.push(piece);
+    px = nx; py = ny;
+  }
+
+  const nLeaf = 10;
+  for (let i = 0; i < nLeaf; i++) {
+    const a = (i / nLeaf) * Math.PI * 2 + R() * 0.35;
+    const len = 2.5 + R() * 1.6;
+    const SEG = 7;
+    const verts = [];
+    for (let s = 0; s < SEG; s++) {
+      const t0 = s / SEG, t1 = (s + 1) / SEG;
+      const pt = (t) => {
+        const rad = len * t;
+        const y = -Math.pow(t, 1.9) * 1.55 + t * 0.10;
+        const wHalf = 0.34 * (1 - t) + 0.025;
+        return {
+          ax: Math.cos(a) * rad - Math.sin(a) * wHalf, az: Math.sin(a) * rad + Math.cos(a) * wHalf, y,
+          bx: Math.cos(a) * rad + Math.sin(a) * wHalf, bz: Math.sin(a) * rad - Math.cos(a) * wHalf,
+        };
+      };
+      const p0 = pt(t0), p1 = pt(t1);
+      verts.push(p0.ax, p0.y, p0.az, p0.bx, p0.y, p0.bz, p1.ax, p1.y, p1.az);
+      verts.push(p0.bx, p0.y, p0.bz, p1.bx, p1.y, p1.bz, p1.ax, p1.y, p1.az);
+    }
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    lg.computeVertexNormals();
+    lg.translate(px, py, 0);
+    leaves.push(lg);
+  }
+  return { trunk, leaves };
+}
+
+// 平涂风里植物必须是纯黑剪影：不受光、不吃色、叶子边缘干净。
+// 一旦让它们受光，量化会把渐变切成一块块绿斑，整条街立刻变"廉价 3D"。
+const trunkMat = new THREE.MeshBasicMaterial({ color: 0x08080a });
+const leafMat = new THREE.MeshBasicMaterial({ color: 0x08080a, side: THREE.DoubleSide });
+const allTrunks = [], allLeaves = [];
+{
+  const R2 = rnd(404);
+  for (let i = 0; i < 24; i++) {
+    const pz = 26 - R2() * (ROAD_LEN - 200);
+    const side = R2() < 0.5 ? -1 : 1;
+    const { trunk, leaves } = palmGeo(1000 + i * 17);
+    const ox = side * (ROAD_W / 2 + 2.3 + R2() * 2.0);
+    const rot = R2() * 6.28;
+    const cos = Math.cos(rot), sin = Math.sin(rot);
+    for (const g of [...trunk, ...leaves]) {
+      g.rotateY(rot);
+      g.translate(ox, 0.15, pz);
+      if (g.attributes.normal) g.computeVertexNormals();
+    }
+    allTrunks.push(...trunk);
+    allLeaves.push(...leaves);
+  }
+}
+scene.add(new THREE.Mesh(mergeGeometries(allTrunks, false), trunkMat));
+{
+  const m = new THREE.Mesh(mergeGeometries(allLeaves, false), leafMat);
+  m.frustumCulled = true;
+  scene.add(m);
+}
+
+// ============================================================ 车
+// 放样：沿 Z 串一串超椭圆截面（不是八角形），圆角靠 power 控制，
+// power 越小越圆，4 左右是"圆角矩形"，接近真车的手感。
+function loft(sections, power = 3.6, N = 14) {
+  const rings = sections.map((s) => {
+    const { z, w, h, y } = s;
+    const a = w / 2, b = h / 2;
+    const pts = [];
+    for (let i = 0; i < N; i++) {
+      const t = (i / N) * Math.PI * 2 - Math.PI / 2;
+      const c = Math.cos(t), sn = Math.sin(t);
+      const x = a * Math.sign(c) * Math.pow(Math.abs(c), 2 / power);
+      const yy = b * Math.sign(sn) * Math.pow(Math.abs(sn), 2 / power);
+      pts.push([x, yy + y, z]);
+    }
+    return pts;
+  });
+
+  const verts = [];
+  for (let i = 0; i < rings.length - 1; i++) {
+    const A = rings[i], B = rings[i + 1];
+    for (let j = 0; j < N; j++) {
+      const j2 = (j + 1) % N;
+      const a = A[j], b = A[j2], c = B[j2], d = B[j];
+      verts.push(...a, ...c, ...b);
+      verts.push(...a, ...d, ...c);
+    }
+  }
+  const S = rings[0], E = rings[rings.length - 1];
+  for (let j = 1; j < N - 1; j++) {
+    verts.push(...S[0], ...S[j], ...S[j + 1]);
+    verts.push(...E[0], ...E[j + 1], ...E[j]);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  // 必须先合并重复顶点再算法线，否则每个三角面独立法线 = 平面着色，
+  // 车身会出现一圈一圈的硬高光边，像 PS1 的模型。
+  const merged = mergeVertices(g, 1e-4);
+  merged.computeVertexNormals();
+  return merged;
+}
+
+function buildCar() {
+  const car = new THREE.Group();
+
+  const paint = new THREE.MeshPhysicalMaterial({
+    color: 0xa81408, metalness: 0.34, roughness: 0.40,
+    clearcoat: 0.80, clearcoatRoughness: 0.18, envMapIntensity: 1.15,
+  });
+  const paintDark = new THREE.MeshPhysicalMaterial({
+    color: 0x6d0d07, metalness: 0.60, roughness: 0.34,
+    clearcoat: 0.9, clearcoatRoughness: 0.14, envMapIntensity: 1.25,
+  });
+  const glass = new THREE.MeshPhysicalMaterial({
+    color: 0x070910, metalness: 0.85, roughness: 0.08, envMapIntensity: 0.85,
+    clearcoat: 1.0,
+  });
+  const rubber = new THREE.MeshStandardMaterial({ color: 0x0d0d0f, roughness: 0.97 });
+  const chrome = new THREE.MeshStandardMaterial({ color: 0xc6c9d0, metalness: 1.0, roughness: 0.14, envMapIntensity: 1.8 });
+  const tail = new THREE.MeshStandardMaterial({
+    color: 0x520505, emissive: 0xff1408, emissiveIntensity: 0.70, roughness: 0.26, metalness: 0.45,
+  });
+  const amber = new THREE.MeshStandardMaterial({
+    color: 0x221400, emissive: 0xff8c18, emissiveIntensity: 0.55, roughness: 0.45,
+  });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x0b0b0d, roughness: 0.88 });
+
+  const L = 5.02, Wd = 2.10;
+
+  // ---- 车身：七道截面，中段最宽、车尾略收、车头收得更狠（宽体）
+  const bodyGeo = loft([
+    { z:  2.510, w: 1.930, h: 0.640, y: 0.688 },
+    { z:  2.330, w: 2.030, h: 0.715, y: 0.698 },
+    { z:  1.780, w: 2.140, h: 0.760, y: 0.700 },   // 后轮拱最宽
+    { z:  0.900, w: 2.080, h: 0.745, y: 0.702 },
+    { z:  0.500, w: 2.040, h: 0.735, y: 0.702 },
+    { z: -0.600, w: 2.020, h: 0.720, y: 0.700 },
+    { z: -1.150, w: 2.100, h: 0.720, y: 0.700 },   // 前轮拱
+    { z: -2.120, w: 2.010, h: 0.665, y: 0.698 },
+    { z: -2.510, w: 1.910, h: 0.600, y: 0.702 },
+  ], 3.5);
+  const body = new THREE.Mesh(bodyGeo, paint);
+  car.add(body);
+
+  // ---- 座舱：后窗斜坡 → 平顶 → 前挡下坡（后沿必须压进车身里，不然会露出一道台阶）
+  const cabGeo = loft([
+    { z:  1.350, w: 1.740, h: 0.100, y: 1.045 },
+    { z:  1.050, w: 1.660, h: 0.120, y: 1.160 },
+    { z:  0.750, w: 1.520, h: 0.120, y: 1.385 },
+    { z:  0.300, w: 1.470, h: 0.100, y: 1.428 },
+    { z: -0.050, w: 1.465, h: 0.100, y: 1.446 },
+    { z: -0.400, w: 1.460, h: 0.100, y: 1.430 },
+    { z: -1.050, w: 1.370, h: 0.110, y: 1.380 },
+    { z: -1.600, w: 1.550, h: 0.120, y: 1.055 },
+  ], 3.0);
+  const cabin = new THREE.Mesh(cabGeo, paint);
+  car.add(cabin);
+
+  // ---- 后窗：贴着座舱背面那道斜面上（下沿要压过座舱后沿，否则会漏出一条缝）
+  const rwTilt = -1.043;
+  const rwCos = Math.cos(rwTilt), rwSin = Math.sin(rwTilt);
+  const rwCY = 1.260, rwCZ = 1.030;
+
+  // 边框先画，四周各多出一圈，压在玻璃下面
+  const rwFrame = new THREE.Mesh(new THREE.PlaneGeometry(1.64, 0.82), dark);
+  rwFrame.position.set(0, rwCY - 0.006, rwCZ - 0.005);
+  rwFrame.rotation.x = rwTilt;
+  car.add(rwFrame);
+
+  const rw = new THREE.Mesh(new THREE.PlaneGeometry(1.56, 0.745), glass);
+  rw.position.set(0, rwCY, rwCZ);
+  rw.rotation.x = rwTilt;
+  car.add(rw);
+
+  // 横向加热丝
+  const wireMat = new THREE.MeshBasicMaterial({ color: 0x40231b });
+  for (let i = -2; i <= 2; i++) {
+    const dy = i * 0.112;
+    const w = new THREE.Mesh(new THREE.BoxGeometry(1.46, 0.0035, 0.004), wireMat);
+    w.position.set(0, rwCY + dy * rwCos + 0.003, rwCZ + dy * rwSin + 0.004);
+    w.rotation.x = rwTilt;
+    car.add(w);
+  }
+
+  // ---- C 柱：贴在后窗两侧
+  for (const side of [-1, 1]) {
+    const p = new THREE.Mesh(new THREE.BoxGeometry(0.118, 0.045, 0.72), paint);
+    p.position.set(side * 0.790, 1.284, 1.058);
+    p.rotation.x = -1.043;
+    car.add(p);
+  }
+
+  // ---- 腰线镀铬条
+  for (const side of [-1, 1]) {
+    const s = new THREE.Mesh(new THREE.BoxGeometry(0.010, 0.030, 3.95), chrome);
+    s.position.set(side * 1.048, 0.900, -0.28);
+    car.add(s);
+  }
+
+  // ---- 侧窗（贴在座舱侧壁，别飘在外面）
+  for (const side of [-1, 1]) {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.30, 1.56), dark);
+    b.position.set(side * 0.726, 1.210, -0.36);
+    car.add(b);
+    const sw = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.255, 1.48), glass);
+    sw.position.set(side * 0.732, 1.210, -0.36);
+    car.add(sw);
+    // B 柱
+    const bp = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.30, 0.10), dark);
+    bp.position.set(side * 0.732, 1.210, -0.30);
+    car.add(bp);
+  }
+
+  // ---- 后备箱盖：车身顶面本身就是曲的，这里只画分缝和鸭尾，不再叠一块平板
+  const tlAngle = 0.0568;
+
+  // 鸭尾：后缘一小片立起
+  const duck = new THREE.Mesh(new THREE.BoxGeometry(1.84, 0.058, 0.10), paintDark);
+  duck.position.set(0, 1.038, 2.40);
+  duck.rotation.x = tlAngle + 0.34;
+  car.add(duck);
+
+  // 后备箱盖两侧的分缝（两段短线，贴在后半段车身顶面上）
+  for (const side of [-1, 1]) {
+    const gap = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.012, 0.92), dark);
+    gap.position.set(side * 0.930, 1.062, 1.96);
+    gap.rotation.x = tlAngle;
+    car.add(gap);
+  }
+  // 横向分缝：后备箱盖前沿
+  const seamF = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.012, 0.012), dark);
+  seamF.position.set(0, 1.086, 1.42);
+  car.add(seamF);
+
+  // ---- 尾灯：横跨车尾的一条窄灯带（肌肉车的识别特征）
+  const tailY = 0.825;
+  for (const side of [-1, 1]) {
+    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.82, 0.145, 0.035), dark);
+    housing.position.set(side * 0.545, tailY, L / 2 + 0.010);
+    car.add(housing);
+
+    const led = new THREE.Mesh(new THREE.BoxGeometry(0.755, 0.072, 0.026), tail);
+    led.position.set(side * 0.545, tailY, L / 2 + 0.024);
+    car.add(led);
+
+    const chromeRim = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.175, 0.010), chrome);
+    chromeRim.position.set(side * 0.545, tailY, L / 2 + 0.002);
+    car.add(chromeRim);
+
+    // 转向灯（琥珀色小段）
+    const am = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.068, 0.024), amber);
+    am.position.set(side * 0.965, tailY, L / 2 + 0.026);
+    car.add(am);
+  }
+  // 中央反光条
+  const centerBar = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.050, 0.020), tail);
+  centerBar.position.set(0, tailY + 0.005, L / 2 + 0.022);
+  car.add(centerBar);
+
+  // ---- 后保险杠：向外凸出一层，让车尾不是一整块平面
+  const bumper = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.235, 0.15), paint);
+  bumper.position.set(0, 0.555, L / 2 + 0.025);
+  car.add(bumper);
+
+  // 保险杠上的横向折线
+  const bLine = new THREE.Mesh(new THREE.BoxGeometry(1.90, 0.010, 0.04), dark);
+  bLine.position.set(0, 0.635, L / 2 + 0.10);
+  car.add(bLine);
+
+  // 下唇
+  const lip = new THREE.Mesh(new THREE.BoxGeometry(1.80, 0.115, 0.17), paintDark);
+  lip.position.set(0, 0.405, L / 2 + 0.015);
+  car.add(lip);
+
+  // ---- 牌照（浅灰，带一点反光；暗色会变成一块黑板）
+  const plate = new THREE.Mesh(
+    new THREE.BoxGeometry(0.40, 0.125, 0.014),
+    new THREE.MeshStandardMaterial({ color: 0x1e3f7a, roughness: 0.45, metalness: 0.35, envMapIntensity: 1.0 }),
+  );
+  plate.position.set(0, 0.575, L / 2 + 0.105);
+  car.add(plate);
+  // 牌照上的一道深色条（字）
+  const plateTxt = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.038, 0.004), new THREE.MeshBasicMaterial({ color: 0xdfe6f0 }));
+  plateTxt.position.set(0, 0.582, L / 2 + 0.113);
+  car.add(plateTxt);
+
+  // ---- 底盘阴影带：让车身下沿"沉"下去，不至于像贴在路面上的一块砖
+  const under = new THREE.Mesh(new THREE.BoxGeometry(1.84, 0.13, 3.4), dark);
+  under.position.set(0, 0.285, -0.1);
+  car.add(under);
+
+  // ---- 扩散器 + 排气
+  const diff = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.14, 0.22), dark);
+  diff.position.set(0, 0.335, L / 2 + 0.005);
+  car.add(diff);
+  for (const side of [-1, 1]) {
+    const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.078, 0.14, 14, 1, true), chrome);
+    pipe.rotation.x = Math.PI / 2;
+    pipe.position.set(side * 0.36, 0.30, L / 2 + 0.02);
+    car.add(pipe);
+    const inner = new THREE.Mesh(new THREE.CircleGeometry(0.062, 14), dark);
+    inner.position.set(side * 0.36, 0.30, L / 2 + 0.085);
+    car.add(inner);
+  }
+
+  // ---- 轮子
+  const tireGeo = new THREE.CylinderGeometry(0.355, 0.355, 0.265, 24);
+  const rimGeo = new THREE.CylinderGeometry(0.235, 0.235, 0.272, 24);
+  const lipGeo = new THREE.CylinderGeometry(0.243, 0.243, 0.09, 24);
+  const spokeGeo = new THREE.BoxGeometry(0.44, 0.048, 0.062);
+  const wheelY = 0.355;
+  const wx = Wd / 2 - 0.055;
+  const wzF = -L / 2 + 1.06;
+  const wzR = L / 2 - 1.12;
+
+  for (const sx of [-1, 1]) {
+    for (const wz of [wzF, wzR]) {
+      const tire = new THREE.Mesh(tireGeo, rubber);
+      tire.rotation.z = Math.PI / 2;
+      tire.position.set(sx * wx, wheelY, wz);
+      car.add(tire);
+
+      const rim = new THREE.Mesh(rimGeo, chrome);
+      rim.rotation.z = Math.PI / 2;
+      rim.position.set(sx * (wx + 0.008), wheelY, wz);
+      car.add(rim);
+
+      const lip = new THREE.Mesh(lipGeo, new THREE.MeshStandardMaterial({ color: 0x33363c, metalness: 0.95, roughness: 0.3 }));
+      lip.rotation.z = Math.PI / 2;
+      lip.position.set(sx * (wx + 0.016), wheelY, wz);
+      car.add(lip);
+
+      for (let s = 0; s < 5; s++) {
+        const sp = new THREE.Mesh(spokeGeo, new THREE.MeshStandardMaterial({ color: 0x24262a, metalness: 0.92, roughness: 0.36 }));
+        sp.position.set(sx * (wx + 0.03), wheelY, wz);
+        sp.rotation.x = (s / 5) * Math.PI;
+        car.add(sp);
+      }
+    }
+
+    // 轮眉
+    for (const wz of [wzF, wzR]) {
+      const arch = new THREE.Mesh(new THREE.TorusGeometry(0.40, 0.035, 6, 16, Math.PI), paintDark);
+      arch.rotation.y = Math.PI / 2;
+      arch.position.set(sx * (Wd / 2 - 0.005), wheelY + 0.04, wz);
+      car.add(arch);
+    }
+  }
+
+  // ---- 后视镜
+  for (const side of [-1, 1]) {
+    const mir = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.085, 0.13), paintDark);
+    mir.position.set(side * 0.93, 1.19, -1.06);
+    car.add(mir);
+  }
+
+  // ---- 车底接地阴影
+  const sh = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.9, 6.0),
+    new THREE.MeshBasicMaterial({
+      map: makeContactShadow(), transparent: true, opacity: 0.85,
+      color: 0x000000, depthWrite: false, blending: THREE.NormalBlending,
+    }),
+  );
+  sh.rotation.x = -Math.PI / 2;
+  sh.position.y = 0.012;
+  car.add(sh);
+
+  return car;
+}
+
+const car = buildCar();
+// 补光只作用在 layer 1，给车单独开一道
+car.traverse((o) => o.layers.enable(1));
+scene.add(car);
+
+// ============================================================ 路面上的太阳反光带
+// 黄昏低角度太阳在湿沥青上拉出一条长条高光，是这张参考图最抓眼的一笔。
+// 真做需要改材质走镜面反射，这里用一张贴地的加法混合贴图，几乎零成本。
+{
+  const W = 128, H = 1024;
+  const { c, x } = cv(W, H);
+  // 远端（消失点）最亮、近端化开 —— 参考图的湿沥青是"远处一片光、脚下只留一线"
+  const g = x.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0.00, 'rgba(255,214,160,0.90)');
+  g.addColorStop(0.30, 'rgba(255,198,132,0.62)');
+  g.addColorStop(0.62, 'rgba(255,176,104,0.22)');
+  g.addColorStop(1.00, 'rgba(255,160,90,0.00)');
+  x.fillStyle = g;
+  x.fillRect(0, 0, W, H);
+
+  // 横向羽化：只有中间亮，两侧化开
+  x.globalCompositeOperation = 'destination-in';
+  const g2 = x.createLinearGradient(0, 0, W, 0);
+  g2.addColorStop(0.00, 'rgba(0,0,0,0)');
+  g2.addColorStop(0.24, 'rgba(0,0,0,0.55)');
+  g2.addColorStop(0.50, 'rgba(0,0,0,1)');
+  g2.addColorStop(0.76, 'rgba(0,0,0,0.55)');
+  g2.addColorStop(1.00, 'rgba(0,0,0,0)');
+  x.fillStyle = g2;
+  x.fillRect(0, 0, W, H);
+
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+
+  // 梯形：近端一条细线、远端铺满路宽，透视之后才是"远处一片、近处一线"
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute([
+    -0.45, 0, -2,   0.45, 0, -2,
+     12.0, 0, -132,  -12.0, 0, -132,
+  ], 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+  geo.setIndex([0, 1, 2, 0, 2, 3]);
+  geo.computeVertexNormals();
+
+  const streak = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+    map: t, transparent: true, opacity: 0.66,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+  }));
+  streak.position.set(0.6, 0.018, 0);
+  streak.renderOrder = 2;
+  scene.add(streak);
+}
+
+// ============================================================ 相机
+// 构图按参考图反解：相机 1.55m 高、车后 5.5m、50° 视场，
+// 车顶落在画面 48%、车底 80%，车尾占宽约 1/4。
+const camState = { yaw: 0, pitch: 0.045, dist: 6.2, height: 1.55 };
+
+function updateCamera() {
+  camera.position.set(
+    Math.sin(camState.yaw) * camState.dist,
+    camState.height,
+    Math.cos(camState.yaw) * camState.dist,
+  );
+  camera.rotation.order = 'YXZ';
+  camera.rotation.set(-camState.pitch, camState.yaw, 0);
+}
+
+let dragging = false, lx = 0, ly = 0;
+canvas.addEventListener('pointerdown', (e) => {
+  dragging = true; lx = e.clientX; ly = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointerup', (e) => {
+  dragging = false; try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  camState.yaw -= (e.clientX - lx) * 0.0038;
+  camState.pitch = THREE.MathUtils.clamp(camState.pitch + (e.clientY - ly) * 0.0022, -0.16, 0.50);
+  lx = e.clientX; ly = e.clientY;
+  updateCamera();
+});
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  camState.dist = THREE.MathUtils.clamp(camState.dist + e.deltaY * 0.009, 2.6, 22);
+  updateCamera();
+}, { passive: false });
+
+// ============================================================ 时段
+let mode = 'dusk';
+const metaEl = document.getElementById('meta');
+
+function applyMode(m) {
+  mode = m;
+  const p = PAL[m];
+  skyUniforms.uTop.value.setHex(p.top);
+  skyUniforms.uHorizon.value.setHex(p.hor);
+  skyUniforms.uSunColor.value.setHex(p.sun);
+  skyUniforms.uMode.value = m === 'day' ? 0 : m === 'dusk' ? 1 : 2;
+
+  sun.color.setHex(p.sun);
+  sun.intensity = p.sunI;
+  hemi.color.setHex(p.hemi);
+  hemi.groundColor.setHex(p.ground);
+  hemi.intensity = p.hemiI;
+  ambient.intensity = p.amb;
+  ambient.color.setHex(m === 'night' ? 0x9fb4d8 : 0xffe0c8);
+
+  scene.fog.color.setHex(p.fog);
+  scene.fog.near = m === 'night' ? 70 : 110;
+  scene.fog.far = m === 'night' ? 520 : 780;
+
+  renderer.toneMappingExposure = p.expo;
+  document.getElementById('hud').style.color = m === 'day' ? '#1d2530' : '#ece6dc';
+  applyEnvironment();
+  metaEl.textContent = `${m === 'day' ? '白天 16:20' : m === 'dusk' ? '黄昏 18:47' : '夜晚 21:10'} · ${fps} FPS`;
+}
+
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === '1') applyMode('day');
+  else if (k === '2') applyMode('dusk');
+  else if (k === '3') applyMode('night');
+  else if (k === 'f') document.getElementById('bars').classList.toggle('on');
+  else if (k === 'p') shoot();
+});
+
+function shoot() {
+  composer.render();
+  const a = document.createElement('a');
+  const d = new Date();
+  a.download = `sunset-drive-${mode}-${d.getHours()}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}.png`;
+  a.href = canvas.toDataURL('image/png');
+  a.click();
+}
+
+// ============================================================ 循环
+let fps = 60, acc = 0, frames = 0, t0 = performance.now(), elapsed = 0;
+
+function loop() {
+  requestAnimationFrame(loop);
+  const now = performance.now();
+  let dt = (now - t0) / 1000;
+  t0 = now;
+  dt = Math.min(dt, 0.05);
+  elapsed += dt;
+
+  skyUniforms.uTime.value = elapsed;
+  sky.position.copy(camera.position);
+
+  acc += dt; frames++;
+  if (acc >= 0.5) {
+    fps = Math.round(frames / acc);
+    frames = 0; acc = 0;
+    metaEl.textContent = `${mode === 'day' ? '白天 16:20' : mode === 'dusk' ? '黄昏 18:47' : '夜晚 21:10'} · ${fps} FPS`;
+  }
+
+  renderer.render(scene, camera);
+  composer.render();
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight, false);
+  composer.setSize(innerWidth, innerHeight);
+});
+
+updateCamera();
+applyMode('dusk');
+loop();
+setTimeout(() => document.getElementById('loading').classList.add('done'), 480);
+
+window.__scene = { scene, camera, renderer, composer, bloom, sun, skyUniforms, car, applyMode, shoot, camState, updateCamera };
+</script>
+</body>
+</html>

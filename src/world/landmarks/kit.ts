@@ -95,6 +95,9 @@ export interface PlaqueDef {
   h: number;
   bg: string;
   fg: string;
+  /** "none" 时不画金边（现代车站的站名直接印在白色檐带上） */
+  border?: string;
+  font?: string;
   /** 匾额朝向（绕 Y，弧度）。不填则朝 +Z。 */
   rot?: number;
 }
@@ -300,6 +303,48 @@ export class Solid {
   quadW(a: number[], b: number[], c: number[], d: number[], color: C3, ref?: number[]) {
     if (ref) this.quadRef(a, b, c, d, color, ref);
     else this.quad(a, b, c, d, color);
+  }
+
+  /**
+   * 任意两点之间的方管：斜拉索、桁架斜撑、网架杆件都用它。
+   * 以 p1→p2 为轴，横截面 w（水平）× h（竖向），生成 4 个侧面。
+   */
+  bar(p1: number[], p2: number[], w: number, h: number, color: C3, ref?: number[]) {
+    const ax = p2[0] - p1[0];
+    const ay = p2[1] - p1[1];
+    const az = p2[2] - p1[2];
+    const len = Math.hypot(ax, ay, az) || 1;
+    const ux = ax / len;
+    const uy = ay / len;
+    const uz = az / len;
+    // n1 = u × up，水平法向；u 竖直时退化，改取 X 轴
+    let n1x = uz;
+    let n1z = -ux;
+    let n1l = Math.hypot(n1x, n1z);
+    if (n1l < 1e-4) {
+      n1x = 1;
+      n1z = 0;
+      n1l = 1;
+    }
+    n1x /= n1l;
+    n1z /= n1l;
+    // n2 = u × n1，另一个横截面方向
+    const n2x = uy * n1z;
+    const n2y = uz * n1x - ux * n1z;
+    const n2z = -uy * n1x;
+    const hw = w / 2;
+    const hh = h / 2;
+    const at = (p: number[], s1: number, s2: number) => [
+      p[0] + n1x * hw * s1 + n2x * hh * s2,
+      p[1] + n2y * hh * s2,
+      p[2] + n1z * hw * s1 + n2z * hh * s2,
+    ];
+    const A = [at(p1, -1, -1), at(p1, 1, -1), at(p1, 1, 1), at(p1, -1, 1)];
+    const B = [at(p2, -1, -1), at(p2, 1, -1), at(p2, 1, 1), at(p2, -1, 1)];
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) % 4;
+      this.quadW(A[i], A[j], B[j], B[i], color, ref);
+    }
   }
 
   triW(a: number[], b: number[], c: number[], color: C3, ref?: number[]) {
@@ -1358,16 +1403,19 @@ export function makePlaque(p: PlaqueDef): THREE.Mesh {
   if (g) {
     g.fillStyle = p.bg;
     g.fillRect(0, 0, cv.width, cv.height);
-    g.strokeStyle = '#c9a24b';
-    g.lineWidth = 10;
-    g.strokeRect(6, 6, cv.width - 12, cv.height - 12);
+    const border = p.border ?? '#c9a24b';
+    if (border !== 'none') {
+      g.strokeStyle = border;
+      g.lineWidth = 10;
+      g.strokeRect(6, 6, cv.width - 12, cv.height - 12);
+    }
     g.fillStyle = p.fg;
     // 字号按"字数铺满匾宽"算，再压到匾高的 0.62 以内。
     // 之前只按高度取字号，1:3 的长匾上字只占中间一小截，看着像块白板。
     const byH = cv.height * 0.62;
     const byW = (cv.width * 0.86) / Math.max(1, p.text.length);
     const fs = Math.max(18, Math.round(Math.min(byH, byW)));
-    g.font = `bold ${fs}px "KaiTi","STKaiti","SimSun",serif`;
+    g.font = `bold ${fs}px ${p.font ?? '"KaiTi","STKaiti","SimSun",serif'}`;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.fillText(p.text, cv.width / 2, cv.height / 2 + cv.height * 0.02);

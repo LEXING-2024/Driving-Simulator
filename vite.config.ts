@@ -65,13 +65,16 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 5173,
+    // 全项目只允许一个 dev server。端口被占时直接报错，不要自动 +1 起第二个，
+    // 否则 5173 上那个还在跑、新脚本又悄悄连到 5174，等于凭空多出一个 vite。
+    strictPort: true,
     // .qa / .tmp / tools 是我们自己的校验脚本与打包产物；Vite 默认监听整个项目根目录，
     // 每跑一次 Node 校验就会全量热重载页面，导致启动统计被打断。
     // reference/ 是 1.9 万张 z18 卫星瓦片（19002 个文件）：chokidar 启动时全量扫描，
     // 会让 dev server 卡住几十秒到几分钟、期间 HTTP 完全不应答 —— 必须排除。
     // dist/ 是每次 build 都会整目录重写的产物，也不该参与热更新。
     watch: {
-      ignored: ['**/.qa/**', '**/.tmp/**', '**/tools/**', '**/reference/**', '**/dist/**'],
+      ignored: ['**/.qa/**', '**/.tmp/**', '**/tools/**', '**/reference/**', '**/dist/**', '**/archive/**', '**/public/data/**'],
     },
   },
   build: {
@@ -82,6 +85,7 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, 'index.html'),
         gallery: resolve(__dirname, 'gallery.html'),
+        buildings: resolve(__dirname, 'buildings.html'),
         car: resolve(__dirname, 'car.html'),
       },
     },

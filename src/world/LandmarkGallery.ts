@@ -150,6 +150,7 @@ export class LandmarkGallery {
   sky: Sky;
   fill: THREE.DirectionalLight;
   fill2: THREE.DirectionalLight;
+  bounce: THREE.DirectionalLight;
   camera: THREE.PerspectiveCamera;
   focused = -1;
   solo = false;
@@ -183,6 +184,11 @@ export class LandmarkGallery {
     this.fill2.position.set(-180, 300, -640);
     this.fill2.castShadow = false;
     scene.add(this.fill2);
+    // 地面反弹：从下往上打，专治檐下望板/斗拱层的死黑；不投影，不参与主光的明暗关系
+    this.bounce = new THREE.DirectionalLight(0xefe9de, 0.55);
+    this.bounce.position.set(0, -1, 0.22);
+    this.bounce.castShadow = false;
+    scene.add(this.bounce);
     scene.add(this.group);
     this.buildGround();
     this.layout();
@@ -220,14 +226,14 @@ export class LandmarkGallery {
 
     const b = new Solid();
     // 石铺大道
-    b.box(0, -0.04, 0, 1980, 0.12, 620, [0.30, 0.305, 0.315]);
+    b.box(0, -0.04, 0, 1980, 0.12, 1300, [0.30, 0.305, 0.315]);
     // 两侧铜线
     for (const sz of [-1, 1]) b.box(0, 0.06, sz * 302, 1980, 0.035, 1.6, [0.36, 0.29, 0.16]);
     // 中轴石带
     b.box(0, 0.055, 0, 1950, 0.03, 18, [0.24, 0.245, 0.252]);
     // 12m 石缝
     for (let x = -972; x <= 972; x += 12) b.box(x, 0.07, 0, 0.12, 0.014, 610, [0.205, 0.21, 0.218]);
-    for (let z = -300; z <= 300; z += 12) b.box(0, 0.07, z, 1960, 0.014, 0.12, [0.205, 0.21, 0.218]);
+    for (let z = -640; z <= 640; z += 12) b.box(0, 0.07, z, 1960, 0.014, 0.12, [0.205, 0.21, 0.218]);
     // 后排树带（树池 + 树冠），只作背景层次；别用近黑色，逆光下会变成一排黑蘑菇
     for (const sz of [-1, 1]) {
       for (let i = 0; i < 24; i++) {
@@ -247,7 +253,7 @@ export class LandmarkGallery {
 
   private layout() {
     const gap = 16;
-    const rows = [0, 1] as const;
+    const rows = [0, 1, 2] as const;
     for (const row of rows) {
       const defs = LANDMARK_DEFS.filter((d) => d.row === row);
       const built: {
@@ -275,11 +281,13 @@ export class LandmarkGallery {
       }
       const total = built.reduce((a, b) => a + b.w, 0) + gap * (built.length - 1);
       let cursor = -total / 2;
-      const z = row === 0 ? -82 : 82;
       const facing = row === 0 ? 0 : Math.PI;
-      for (const it of built) {
-        const cx = cursor + it.w / 2;
-        cursor += it.w + gap;
+      for (let idx = 0; idx < built.length; idx++) {
+        const it = built[idx];
+        // 桥区（row 2）不参与横向排布：每座各自居中、沿 Z 并排，读起来像同一段江面
+        const cx = row === 2 ? 0 : cursor + it.w / 2;
+        const z = row === 2 ? 250 + idx * 84 : row === 1 ? 82 : -82;
+        if (row !== 2) cursor += it.w + gap;
         // 摆位用全量 bbox（含台地），保证相邻台地不叠；取景用主体 bbox。
         const fc = it.box.getCenter(new THREE.Vector3());
         const m = new THREE.Matrix4()
@@ -373,7 +381,7 @@ export class LandmarkGallery {
     }
     const t = this.goalTarget;
     let dist = 140;
-    for (; dist < 1800; dist *= 1.04) {
+    for (; dist < 6000; dist *= 1.04) {
       cam.position.set(
         t.x + Math.sin(this.goalYaw) * Math.cos(this.goalPitch) * dist,
         t.y + Math.sin(this.goalPitch) * dist,
@@ -388,7 +396,7 @@ export class LandmarkGallery {
       }
       if (ok) break;
     }
-    this.goalDist = Math.min(1800, dist);
+    this.goalDist = Math.min(6000, dist);
     this.setShadowRange(Math.max(120, Math.max(maxX - minX, maxZ - minZ) * 0.55));
     if (!animate) {
       this.target.copy(this.goalTarget);
@@ -407,12 +415,17 @@ export class LandmarkGallery {
     const size = it.core.getSize(new THREE.Vector3());
     const h = Math.max(1, size.y);
     this.goalTarget.set(it.center.x, it.core.min.y + h * 0.47, it.center.z);
-    // 取景同时照顾宽、深、高：高塔按 1.3 倍高度，长条建筑按宽度。
-    const base = Math.max(size.x * 1.05, size.z, h * 1.55);
+    // 取景按"半幅宽度 ÷ 视锥半角"算真实距离：老公式把整幅宽当成半径，长条桥被推远了一倍
+    const fovR = (this.camera.fov * Math.PI) / 360;
+    const asp = this.camera.aspect || 1.6;
+    const dW = size.x / 2 / (Math.tan(fovR) * asp);
+    const dD = size.z / 2 / (Math.tan(fovR) * asp);
+    const dH = size.y / 2 / Math.tan(fovR);
+    const base = Math.max(dW, dD, dH) * 1.12;
     const v = VIEWS[view];
     this.goalYaw = it.facing + v.az;
     this.goalPitch = v.pitch;
-    this.goalDist = Math.max(16, Math.min(900, base * v.dist));
+    this.goalDist = Math.max(16, Math.min(4200, base * v.dist));
     this.setShadowRange(Math.max(42, Math.min(150, Math.max(size.x, size.z) * 0.85)));
     this.solo = true;
     this.refreshVisibility();
@@ -471,7 +484,7 @@ export class LandmarkGallery {
       this.sky.sun.intensity = 2.35;
       this.sky.sun.color.setHex(0xfff2da);
       this.sky.hemi.intensity = 0.95;
-      this.sky.ambient.intensity = 0.12;
+      this.sky.ambient.intensity = 0.30;
       this.fill.intensity = 0.3;
       this.fill.color.setHex(0xd6e6ff);
       this.fill2.intensity = 0.95;
@@ -611,4 +624,8 @@ const VIEWS: Record<ViewName, { az: number; pitch: number; dist: number }> = {
   /** 近景：专门用来看材质（砖缝、瓦垄、木纹、彩画），验收贴图用。 */
   close: { az: 0.22, pitch: 0.08, dist: 0.4 },
 };
+
+
+
+
 

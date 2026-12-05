@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Real Drive · 电影场景</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07070a; }
+  body {
+    font-family: "Inter", "Noto Sans SC", -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: #e9e4dc;
+  }
+  #scene { display: block; width: 100vw; height: 100vh; }
+
+  /* 暗角：不加后处理也能把视线压到中间，一毫秒都不花 */
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none; z-index: 3;
+    background:
+      radial-gradient(120% 78% at 50% 46%, rgba(0,0,0,0) 42%, rgba(0,0,0,.28) 76%, rgba(0,0,0,.62) 100%);
+    mix-blend-mode: multiply;
+  }
+  /* 电影遮幅（2.35:1），按 F 切换 */
+  #letterbox { position: fixed; inset: 0; pointer-events: none; z-index: 4; display: none; }
+  #letterbox.on { display: block; }
+  #letterbox::before, #letterbox::after {
+    content: ""; position: absolute; left: 0; right: 0; height: 11.8vh; background: #000;
+  }
+  #letterbox::before { top: 0; }
+  #letterbox::after { bottom: 0; }
+
+  #hud {
+    position: fixed; top: 22px; left: 26px; z-index: 6; pointer-events: none;
+    text-shadow: 0 1px 12px rgba(0,0,0,.85);
+  }
+  #hud .kicker { font-size: 10px; letter-spacing: .32em; color: rgba(233,228,220,.5); text-transform: uppercase; }
+  #hud .name { font-size: 26px; font-weight: 700; letter-spacing: .02em; margin-top: 4px; }
+  #hud .meta { font-size: 11px; color: rgba(233,228,220,.55); margin-top: 6px; letter-spacing: .06em; font-variant-numeric: tabular-nums; }
+
+  #tip {
+    position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 6;
+    font-size: 11px; letter-spacing: .08em; color: rgba(233,228,220,.42);
+    display: flex; gap: 18px; pointer-events: none; white-space: nowrap;
+  }
+  #tip b { color: rgba(255,225,190,.86); font-weight: 600; }
+
+  #loading {
+    position: fixed; inset: 0; z-index: 10; background: #08070a;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+    transition: opacity .7s ease;
+  }
+  #loading.done { opacity: 0; pointer-events: none; }
+  #loading .t { font-size: 12px; letter-spacing: .3em; color: rgba(255,205,155,.75); text-transform: uppercase; }
+  #loading .bar { width: 260px; height: 1px; background: rgba(255,255,255,.12); overflow: hidden; }
+  #loading .bar i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #ff8a45, #ffd3a2); transition: width .3s ease; }
+  #loading .s { font-size: 11px; color: rgba(233,228,220,.42); letter-spacing: .05em; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="vignette"></div>
+<div id="letterbox"></div>
+
+<div id="hud">
+  <div class="kicker">Real Drive / Cinematic</div>
+  <div class="name" id="roadName">载入中</div>
+  <div class="meta" id="meta">—</div>
+</div>
+
+<div id="tip">
+  <span><b>拖拽</b> 旋转</span>
+  <span><b>滚轮</b> 推拉</span>
+  <span><b>1 / 2 / 3</b> 白天 · 黄昏 · 夜晚</span>
+  <span><b>F</b> 遮幅</span>
+  <span><b>P</b> 截图</span>
+</div>
+
+<div id="loading">
+  <div class="t">Loading Real Drive</div>
+  <div class="bar"><i id="bar"></i></div>
+  <div class="s" id="status">初始化渲染引擎…</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { Geo } from '/src/world/geo.ts';
+import { World } from '/src/world/World.ts';
+import { Vehicle } from '/src/vehicle/Vehicle.ts';
+
+// ---------------------------------------------------------------- 渲染器
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  powerPreference: 'high-performance',
+  stencil: false,
+  preserveDrawingBuffer: true, // 为了能随时 P 键抓图
+});
+renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+renderer.setSize(window.innerWidth, window.innerHeight, false);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.16;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.3, 20000);
+
+// ---------------------------------------------------------------- 机位
+// 端州四路：朝东北，正对夕阳。坐标来自 .qa/shots/cameras.json，不要手改。
+const SPOT = { name: '端州四路', x: -3588.5, z: -765.2, head: 1.136 };
+
+const rig = new THREE.Object3D();          // 跟着车的一组坐标，用来算机位
+rig.rotation.order = 'YXZ';
+scene.add(rig);
+
+const camRig = { yaw: 0, pitch: 0.075, dist: 6.3, height: 1.02 };
+const camLocal = new THREE.Vector3();
+const camTargetLocal = new THREE.Vector3(0, 0.86, -12);
+const worldPos = new THREE.Vector3();
+const worldTarget = new THREE.Vector3();
+
+let geo = null;
+let world = null;
+let vehicle = null;
+let ready = false;
+let elapsed = 0;
+let paused = false;
+let mode = 'dusk';
+
+const barEl = document.getElementById('bar');
+const statusEl = document.getElementById('status');
+const loadingEl = document.getElementById('loading');
+const roadNameEl = document.getElementById('roadName');
+const metaEl = document.getElementById('meta');
+
+function progress(p, label) {
+  barEl.style.width = Math.round(Math.max(0, Math.min(1, p)) * 100) + '%';
+  if (label) statusEl.textContent = label + '…';
+}
+
+// ---------------------------------------------------------------- 启动
+async function boot() {
+  geo = new Geo();
+  await geo.load((p, l) => progress(p, l));
+
+  progress(0.42, '生成地形与路网');
+  world = new World(scene, geo);
+  await world.build((p, l) => progress(p, l));
+
+  progress(0.96, '装配车辆');
+  vehicle = new Vehicle(world.roads, world.buildings, geo);
+  scene.add(vehicle.group);
+  vehicle.reset(SPOT.x, SPOT.z, SPOT.head);
+
+  // 预热：先把车周围的路面和楼建出来，否则第一帧是空的
+  world.preload(SPOT.x, SPOT.z);
+  world.setTime(mode);
+
+  applyCamera();
+  progress(1, '准备就绪');
+  setTimeout(() => loadingEl.classList.add('done'), 240);
+  roadNameEl.textContent = SPOT.name;
+  ready = true;
+  // 给截图/调试脚本留一个入口
+  window.__cinema = { scene, camera, renderer, world, vehicle, camRig, setMode, shoot, applyCamera, SPOT };
+}
+
+// ---------------------------------------------------------------- 相机
+// 相机不进 rig 的子节点：camera.lookAt 吃的是世界坐标，挂在局部坐标里朝向会错。
+// 这里只把局部偏移用 rig 的世界矩阵变换出去。
+function applyCamera() {
+  if (!vehicle) return;
+  rig.position.set(vehicle.x, vehicle.y, vehicle.z);
+  rig.rotation.y = -vehicle.heading;
+  rig.updateMatrixWorld(true);
+
+  const cp = Math.cos(camRig.pitch);
+  camLocal.set(
+    Math.sin(camRig.yaw) * camRig.dist * cp,
+    camRig.height + Math.sin(camRig.pitch) * camRig.dist,
+    Math.cos(camRig.yaw) * camRig.dist * cp,
+  );
+  worldPos.copy(camLocal).applyMatrix4(rig.matrixWorld);
+  worldTarget.copy(camTargetLocal).applyMatrix4(rig.matrixWorld);
+  camera.position.copy(worldPos);
+  camera.lookAt(worldTarget);
+  camera.updateMatrixWorld();
+}
+
+// ---------------------------------------------------------------- 交互
+let dragging = false;
+let lastX = 0;
+let lastY = 0;
+
+canvas.addEventListener('pointerdown', (e) => {
+  dragging = true;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointerup', (e) => {
+  dragging = false;
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  camRig.yaw -= dx * 0.004;
+  camRig.pitch = Math.max(-0.02, Math.min(0.55, camRig.pitch + dy * 0.0025));
+  applyCamera();
+});
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  camRig.dist = Math.max(4.2, Math.min(26, camRig.dist + e.deltaY * 0.012));
+  applyCamera();
+}, { passive: false });
+
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === '1') { setMode('day'); }
+  else if (k === '2') { setMode('dusk'); }
+  else if (k === '3') { setMode('night'); }
+  else if (k === 'f') { document.getElementById('letterbox').classList.toggle('on'); }
+  else if (k === 'p') { shoot(); }
+  else if (k === 's') { renderer.shadowMap.enabled = !renderer.shadowMap.enabled; if (world) world.sky.sun.castShadow = renderer.shadowMap.enabled; }
+  else if (k === ' ') { paused = !paused; }
+});
+
+function setMode(m) {
+  mode = m;
+  if (!world) return;
+  world.setTime(m);
+  metaEl.dataset.mode = m;
+}
+
+// 截图：render 之后立刻取，否则 canvas 会被清空
+function shoot() {
+  renderer.render(scene, camera);
+  const url = canvas.toDataURL('image/png');
+  const a = document.createElement('a');
+  const d = new Date();
+  const stamp = `${d.getHours()}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
+  a.href = url;
+  a.download = `realdrive-${mode}-${stamp}.png`;
+  a.click();
+}
+
+// ---------------------------------------------------------------- 循环
+function tick() {
+  requestAnimationFrame(tick);
+  const now = performance.now();
+  let dt = (now - (tick.last || now)) / 1000;
+  tick.last = now;
+  dt = Math.min(dt, 0.05);
+
+  if (!ready || paused) return;
+
+  elapsed += dt;
+
+  // 车静止，但 update 要跑：悬挂、轮胎、灯光状态都挂在里面
+  vehicle.update(dt);
+  applyCamera();
+
+  world.update(elapsed, vehicle.x, vehicle.z, camera);
+
+  metaEl.textContent = `${modeLabel(mode)} · ${Math.round(1 / Math.max(dt, 1e-3))} FPS · ${renderer.info.render.calls} calls`;
+
+  renderer.render(scene, camera);
+}
+
+function modeLabel(m) {
+  return m === 'day' ? '白天 15:40' : m === 'dusk' ? '黄昏 18:47' : '夜晚 21:10';
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+});
+
+boot().then(() => tick()).catch((err) => {
+  console.error(err);
+  statusEl.textContent = '启动失败：' + (err && err.message ? err.message : err);
+  loadingEl.style.opacity = '1';
+});
+</script>
+</body>
+</html>

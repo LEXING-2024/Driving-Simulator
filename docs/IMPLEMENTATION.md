@@ -6,6 +6,7 @@
 
 ## 最新变更（倒序）
 
+- **2026-12-04**：鼎湖基围回归修复。12-03 的混合 DEM 只列了端州/高要 10 条堤，鼎湖沿江路/堤坝路直接吃 FABDEM，永安、广利堤顶被压低 2.1~2.6m。把 `12725/15482/12887`（沿江路）、`7734`（堤坝路）、`14024`（黄布沙堤围巷）补进 `LEVEES`，并把 SRTM 源改回 `archive/backups/dem-swap-20261203/dem-srtm-original.bin`（不能再读已被覆盖的 dem.bin），重建后依次重烘 roads（74.9MB）/ terrain（324 块）/ props。复测：永安堤顶 +2.4m、广利堤顶 +4.1m，`qa:map` P0 273 / P1 2266 / P2 4620。
 - **2026-12-03**：四区融合 DEM 落盘（FABDEM + SRTM 堤顶 + OSM 水面）；`src/world/road/` 拆成 22 个文件；桥涵净高改为 `targetClear + climbCap`；README / AGENTS / ARCHITECTURE 定稿，仓库首次上传。
 - **2026-12-02**：路口算法网格化（24.2s → 3.1s）；路网/道具/自然三类静态 bake 上线；地图单次全图重绘 118ms → 14–24ms。
 - **2026-12-01**：车辆物理、车模、`car.html` 调试台、GTA6 风 UI 与大地图成形；《玩法与画质升级方案》完成。
@@ -390,7 +391,7 @@ npm run build      # tsc --noEmit && vite build
 npm run preview
 ```
 
-Windows 也可以双击 `启动游戏.bat`（端口 5180，`--strictPort`）。
+Windows 也可以双击 `启动游戏.bat`（端口 5173；已有 dev server 就直接开浏览器，不重复起）。
 
 数据与烘焙：
 
@@ -402,7 +403,7 @@ npm run bake:roads  # → road-bake.json.gz（约 82MB，改路网几何后必�
 npm run bake:props  # → props-bake.json.gz / nature-bake.json.gz
 ```
 
-`.qa/` 下的无头脚本默认连 5174，跑之前要 `npm run dev -- --port 5174`；`boot*.cjs` 默认 5173。
+`tools/` 下的无头脚本统一连 5173，并自动复用已在运行的 dev server（没有才自己起，用完关掉）；全项目只有一个 dev 端口。
 
 **本仓库不包含 bake 文件**（见 §14）。首次 clone 后启动会走完整计算并写入 IndexedDB，耗时约 77s；要恢复到 20s 级冷启动，在本地跑一次 `npm run bake:roads && npm run bake:props` 即可。
 

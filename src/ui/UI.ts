@@ -14,6 +14,8 @@ export interface Settings {
   mapRotate: boolean;
   mapTheme: MapTheme;
   altitude: boolean;
+  /** 夜雨光效：bloom + 湿地面灯光反射 + 灯头光晕。默认关闭，保持原画面。 */
+  nightFx: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -26,6 +28,7 @@ export const DEFAULT_SETTINGS: Settings = {
   mapRotate: true,
   mapTheme: 'dark',
   altitude: true,
+  nightFx: false,
 };
 
 const STORE_KEY = 'realdrive.settings.v1';
@@ -73,11 +76,16 @@ export class UI {
   private lastMap = 0;
   private starEls: HTMLElement[] = [];
   private lastClock = '';
+  private lastLimit = -1;
+  private lastWanted = -1;
+  private lastFps = -1;
+  private hudEls: Record<string, HTMLElement> = {};
 
   constructor(map: MapRenderer) {
     this.map = map;
     if (this.settings.mapTheme !== 'dark' && this.settings.mapTheme !== 'light') this.settings.mapTheme = 'dark';
     this.map.setTheme(this.settings.mapTheme);
+    this.cacheHudEls();
     this.buildStars();
     this.bind();
     this.applySettingsForm();
@@ -107,6 +115,36 @@ export class UI {
 
   private $(id: string) {
     return document.getElementById(id)!;
+  }
+
+  /** HUD 帧内高频更新：元素引用缓存一次，避免每 60ms 重复 getElementById。 */
+  private cacheHudEls() {
+    for (const id of [
+      'hud-speed',
+      'hud-gear',
+      'hud-gear-num',
+      'hud-mode',
+      'rpm-bar',
+      'hud-points',
+      'hud-fine',
+      'hud-road',
+      'hud-district',
+      'hud-speedlimit',
+      'hud-abs',
+      'hud-alt',
+      'hud-fps',
+      'fps-readout',
+      'minimap',
+    ]) {
+      const el = this.$(id);
+      if (el) this.hudEls[id] = el;
+    }
+  }
+
+  /** 只有文本真的变化才写 DOM；HUD 大多数字段每帧都是同一个值。 */
+  private setHudText(id: string, value: string) {
+    const el = this.hudEls[id];
+    if (el && el.textContent !== value) el.textContent = value;
   }
 
   private buildStars() {
@@ -185,6 +223,7 @@ export class UI {
     bindSetting('set-steer', 'steer', 'number');
     bindSetting('set-maprotate', 'mapRotate', 'checked');
     bindSetting('set-altitude', 'altitude', 'checked');
+    bindSetting('set-nightfx', 'nightFx', 'checked');
     this.$('set-altitude').addEventListener('change', () => this.applyAltitude());
 
     this.$('set-maptheme').addEventListener('change', () => {
@@ -221,6 +260,7 @@ export class UI {
     (this.$('set-steer') as HTMLInputElement).value = String(this.settings.steer);
     (this.$('set-maprotate') as HTMLInputElement).checked = this.settings.mapRotate;
     (this.$('set-altitude') as HTMLInputElement).checked = this.settings.altitude;
+    (this.$('set-nightfx') as HTMLInputElement).checked = this.settings.nightFx;
     (this.$('set-maptheme') as HTMLSelectElement).value = this.settings.mapTheme;
   }
 
@@ -478,6 +518,21 @@ export class UI {
     this.$('pause-violations').textContent = String(violations);
   }
 
+  /** 右上角 FPS：0.5s 窗口均值，整数显示；颜色只做档位提示，不参与任何逻辑。 */
+  setFps(fps: number) {
+    if (!Number.isFinite(fps)) return;
+    const n = Math.max(0, Math.min(999, Math.round(fps)));
+    if (n === this.lastFps) return;
+    this.lastFps = n;
+    const value = this.hudEls['hud-fps'];
+    const root = this.hudEls['fps-readout'];
+    if (value) value.textContent = String(n);
+    if (root) {
+      root.dataset.level = n >= 55 ? 'good' : n >= 30 ? 'mid' : 'bad';
+      root.setAttribute('aria-label', `帧率 ${n}`);
+    }
+  }
+
   update(dt: number) {
     if (!this.inGame || !this.vehicle || !this.rules) return;
     if (this.toastTimer > 0) {
@@ -494,22 +549,35 @@ export class UI {
     this.lastHud = 0;
     const v = this.vehicle;
     const r = this.rules;
-    this.$('hud-speed').textContent = String(Math.round(v.speedKmh)).padStart(1, '0');
-    this.$('hud-gear').textContent = v.mode;
-    this.$('hud-gear-num').textContent = v.gearLabel;
-    this.$('hud-mode').textContent = v.mode === 'R' ? '倒车' : '自动';
-    this.$('rpm-bar').style.width = `${Math.min(100, (v.rpm / 6600) * 100)}%`;
-    this.$('hud-points').textContent = String(r.points);
-    this.$('hud-fine').textContent = String(r.fine);
-    this.$('hud-road').textContent = r.roadName || '城市道路';
-    this.$('hud-district').textContent = r.district;
-    this.$('hud-speedlimit').textContent = String(r.limit);
-    this.starEls.forEach((el, i) => el.classList.toggle('on', i < r.wanted));
-    this.$('hud-abs').textContent = v.brake > 0.85 && v.speedKmh > 8 ? 'ABS' : 'ESP';
-    if (this.settings.altitude !== false) this.$('hud-alt').textContent = `海拔 ${Math.round(v.y)} m`;
+    this.setHudText('hud-speed', String(Math.round(v.speedKmh)));
+    this.setHudText('hud-gear', v.mode);
+    this.setHudText('hud-gear-num', v.gearLabel);
+    this.setHudText('hud-mode', v.mode === 'R' ? '倒车' : '自动');
+    const rpmBar = this.hudEls['rpm-bar'];
+    if (rpmBar) rpmBar.style.transform = `scaleX(${Math.min(1, Math.max(0, v.rpm / 6600)).toFixed(3)})`;
+    this.setHudText('hud-points', String(r.points));
+    this.setHudText('hud-fine', String(r.fine));
+    this.setHudText('hud-road', r.roadName || '城市道路');
+    this.setHudText('hud-district', r.district);
+    if (r.limit !== this.lastLimit) {
+      this.lastLimit = r.limit;
+      const limitEl = this.hudEls['hud-speedlimit'];
+      if (limitEl) {
+        limitEl.textContent = String(r.limit);
+        limitEl.dataset.digits = r.limit >= 100 ? '3' : '2';
+        limitEl.setAttribute('aria-label', `限速 ${r.limit} 公里每小时`);
+      }
+    }
+    if (r.wanted !== this.lastWanted) {
+      this.lastWanted = r.wanted;
+      this.starEls.forEach((el, i) => el.classList.toggle('on', i < r.wanted));
+    }
+    this.setHudText('hud-abs', v.brake > 0.85 && v.speedKmh > 8 ? 'ABS' : 'ESP');
+    if (this.settings.altitude !== false) this.setHudText('hud-alt', `海拔 ${Math.round(v.y)} m`);
     if (this.lastMap > 0.08) {
       this.lastMap = 0;
-      this.map.drawMinimap(this.$('minimap') as HTMLCanvasElement, v, this.settings.mapRotate);
+      const canvas = this.hudEls['minimap'] as HTMLCanvasElement | undefined;
+      if (canvas) this.map.drawMinimap(canvas, v, this.settings.mapRotate);
     }
   }
 

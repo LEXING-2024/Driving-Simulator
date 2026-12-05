@@ -70,6 +70,49 @@ export const CLASS_SPEED: Record<string, number> = {
 };
 
 /**
+ * 能生成“车行隧道”的道路等级。
+ *
+ * OSM 的 `tunnel=yes` 不区分车行隧道和地下人行通道 / 地下车库坡道 / 地下公交站。
+ * footway / pedestrian / path / steps / cycleway / track 是行人体系，service / busway
+ * 多是车库坡道与站场通道：它们按车行隧道拟合时会被压到地面以下 7~12m，再沿同类
+ * 道路拉出 200m 敞开引道，端州牌坊广场那种“广场被挖成天坑”就是这么来的。
+ *
+ * 这里只保留真正会通行机动车、且有连续纵断面的道路等级；link 一并保留，
+ * 因为高速/快速路隧道洞口常接一段 `*_link` 匝道。
+ */
+export const VEHICLE_TUNNEL_CLASS =
+  /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$/;
+
+export function isVehicleTunnelClass(c: string): boolean {
+  return VEHICLE_TUNNEL_CLASS.test(c);
+}
+
+/**
+ * 隧道净高（米）。车行隧道按 5.6m 的机动车限界；行人/自行车/服务/公交
+ * 按各自的使用对象收小，洞门才不会在广场上立成一堵 6m 高的混凝土墙。
+ */
+export function tunnelClearance(c: string): number {
+  if (c === 'busway') return 4.2;
+  if (c === 'service') return 3.2;
+  if (c === 'track') return 3.0;
+  if (/^(footway|pedestrian|path|cycleway|steps)$/.test(c)) return 2.6;
+  return 5.6;
+}
+
+/**
+ * 非车行隧道洞口的敞开段长度（米）。行人按 ~42° 的楼梯/坡道，服务道按
+ * ~22° 的车库坡道，公交按 ~27° 的站场坡道；都夹在隧道自身长度以内。
+ * 车行隧道不用这个值，仍走 `lowerTunnelApproach` 的 90~420m 引道。
+ */
+export function tunnelPortalRamp(c: string, depth: number): number {
+  const d = Math.max(0, depth);
+  if (c === 'service') return Math.min(60, Math.max(12, d * 2.5));
+  if (c === 'busway') return Math.min(70, Math.max(16, d * 2.0));
+  if (c === 'track') return Math.min(50, Math.max(10, d * 2.2));
+  return Math.min(24, Math.max(6, d * 1.1));
+}
+
+/**
  * 路肩/边缘带宽度（单侧，米）。0 = 不铺。
  *
  * `world.json` 的 `w` 是行车道净宽，不含硬路肩和缘石带。只在有明确路缘体系

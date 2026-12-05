@@ -130,6 +130,7 @@ export interface BakedToken {
   tunnelKind?: 'mountain' | 'cut' | 'shallow';
   portalA?: number;
   portalB?: number;
+  portalInternal?: [boolean, boolean];
   coverTop?: number;
   clearance?: number;
   trench?: number[];
@@ -298,6 +299,7 @@ export function tokenToBaked(t: Tokens): BakedToken {
     tunnelKind: t.tunnelKind,
     portalA: t.portalA,
     portalB: t.portalB,
+    portalInternal: t.portalInternal,
     coverTop: t.coverTop,
     clearance: t.clearance,
     trench: t.trench,
@@ -335,6 +337,7 @@ export function bakedToToken(b: BakedToken): Tokens {
     tunnelKind: b.tunnelKind,
     portalA: b.portalA,
     portalB: b.portalB,
+    portalInternal: b.portalInternal,
     coverTop: b.coverTop,
     clearance: b.clearance,
     trench: b.trench,

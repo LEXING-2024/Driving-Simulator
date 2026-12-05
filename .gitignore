@@ -38,3 +38,16 @@ preview.log
 .idea/
 .DS_Store
 Thumbs.db
+
+# Vite 配置临时快照
+vite.config.ts.timestamp-*.mjs
+
+# 本地工具状态
+.workbuddy/
+
+# 地形烘焙临时目录（bake-terrain 先写 tmp，完整后整体 rename）
+public/data/terrain.tmp/
+
+# QA 生成物（npm run qa:map / qa:shots 可重跑）
+qa-report.json
+qa-report.md

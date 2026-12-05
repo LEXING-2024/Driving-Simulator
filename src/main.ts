@@ -9,6 +9,8 @@ import { Input } from './core/Input';
 import { AudioEngine } from './core/Audio';
 import { UI, Settings, DEFAULT_SETTINGS } from './ui/UI';
 import { MapRenderer } from './ui/Minimap';
+import { PostFX } from './core/PostFX';
+import { LampField } from './world/scene/LampField';
 
 const canvas = document.getElementById('scene') as HTMLCanvasElement;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance', stencil: false });
@@ -17,13 +19,17 @@ renderer.setPixelRatio(Math.min(1.25, window.devicePixelRatio || 1));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.02;
+renderer.toneMappingExposure = 1.08;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.localClippingEnabled = true;
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.5, 12000);
 camera.position.set(-2843, 8, -120);
+
+// 后处理：HDR→bloom→ACES/调色。构造函数里会把 renderer.toneMapping 切到
+// NoToneMapping（否则内置材质会在材质内先 ACES 一次、最后再 ACES 一次）。
+const postfx = new PostFX(renderer, scene, camera);
 
 const input = new Input(canvas);
 const audio = new AudioEngine();
@@ -36,6 +42,7 @@ let rig: CameraRig;
 let ui: UI;
 let mapRenderer: MapRenderer;
 let rain: RainSystem;
+let lampField: LampField | null = null;
 let paused = false;
 let started = false;
 let simTime = 0;
@@ -45,6 +52,8 @@ let accumulator = 0;
 let settings: Settings = DEFAULT_SETTINGS;
 let spawn = { token: null as any, t: 0.32 };
 let fpsSamples: number[] = [];
+let fpsWindowTime = 0;
+let fpsWindowFrames = 0;
 let lowPerfTimer = 0;
 let perfDropped = false;
 
@@ -73,6 +82,16 @@ async function boot() {
 
     world = new World(scene, geo);
     await world.build((p, l) => progress(p, l));
+
+    // 灯光池：路面反射与光晕共用一份「最近的灯」。数组引用直接交给材质，
+    // 之后每帧原地改写即可，不需要重新赋值 uniform。
+    lampField = new LampField(scene, world.props);
+    const roadMat = world.roads.roadMaterialRef;
+    roadMat.uniforms.uLampPos.value = lampField.pos;
+    roadMat.uniforms.uLampColor.value = lampField.col;
+    // PostFX 的 composer 按线性空间做 bloom + ACES + sRGB 编码；自定义 shader
+    // 的颜色是按 sRGB 直觉写的，打开后处理时必须在线性空间出口，否则会被二次 gamma。
+    roadMat.uniforms.uOutLinear.value = postfx.enabled ? 1 : 0;
 
     progress(0.97, '启动车辆');
     await raf();
@@ -118,8 +137,28 @@ async function boot() {
       rules,
       renderer,
       camera,
+      postfx,
+      // dev 截图用：一次改时段+雨+光效，走完整 applySettings（bloom/湿滑/灯池一起切）
+      setAtmosphere: (time: string, rain: boolean, fx = true) => {
+        settings.time = time as Settings['time'];
+        settings.rain = rain;
+        settings.nightFx = fx;
+        applySettings(settings);
+        ui.syncSettingsForm?.();
+      },
+      get lamps() {
+        return lampField;
+      },
       freeCam: (x: number, y: number, z: number, tx: number, ty: number, tz: number) => {
         (window as any).__rd.free = { p: new THREE.Vector3(x, y, z), t: new THREE.Vector3(tx, ty, tz) };
+      },
+      // dev 截图用：把"流式中心"挪到目标点，否则只动相机会拍到空地（路块跟随车）。
+      snapTo: (x: number, z: number) => {
+        const w = world as any;
+        w.preload?.(x, z);
+        w.roadStream?.update?.(x, z, true);
+        w.buildingStream?.update?.(x, z, true);
+        return w.terrain?.heightAt?.(x, z) ?? 0;
       },
       get fps() {
         return 1 / (fpsSamples.reduce((a, b) => a + b, 0) / Math.max(1, fpsSamples.length));
@@ -250,6 +289,15 @@ function applyViewport() {
   const dpr = settings.quality === 'low' ? 0.72 : settings.quality === 'medium' ? Math.min(1, window.devicePixelRatio) : Math.min(1.5, window.devicePixelRatio);
   renderer.setPixelRatio(dpr);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
+  // composer 的 RT 尺寸跟 dpr 走，否则换画质后 bloom 会按旧分辨率模糊
+  postfx.setSize(window.innerWidth, window.innerHeight);
+  // gl_PointSize 是物理像素，光晕尺寸必须按 drawingBuffer 高度换算
+  lampField?.setViewportHeight(window.innerHeight * dpr);
+}
+
+/** 时段 → 夜间权重（路灯亮度、bloom、调色的共用开关）。 */
+function modeNight(t: string): number {
+  return t === 'night' ? 1 : t === 'dusk' ? 0.55 : 0;
 }
 
 function applySettings(s: Settings) {
@@ -259,11 +307,21 @@ function applySettings(s: Settings) {
   if (world) {
     world.sky.sun.castShadow = s.shadows;
     world.terrain.setQuality(s.quality);
+    world.buildings?.setQuality(s.quality);
+    // 夜雨光效：默认关。关掉时 bloom/光晕/地面灯光反射全停，画面回到改造前。
+    const fx = s.nightFx;
+    postfx.setEnabled(fx);
+    lampField?.setEnabled(fx);
+    world.props.setNightFx(fx);
+    rain?.setFxEnabled(fx);
     world.setTime(s.time);
     const rm = world.roads.roadMesh.material as THREE.ShaderMaterial;
     rm.uniforms.uWet.value = s.rain ? 0.85 : 0;
+    rm.uniforms.uFx.value = fx ? 1 : 0;
     if (rain) rain.setVisible(s.rain);
     if (vehicle) vehicle.setWet(s.rain ? 0.85 : 0);
+    // bloom 与调色按时段/雨量给：白天把 bloom 压到最低，否则晴天的白墙会糊
+    postfx.setAtmosphere(modeNight(s.time), s.rain ? 0.85 : 0);
   }
   audio.setVolume(s.volume / 100);
   updateWeatherLabel();
@@ -335,6 +393,7 @@ function animate() {
   if (!started || !ui) {
     return;
   }
+  sampleFps(raw);
   handleKeys();
   if (ui.inGame) {
     if (!paused) {
@@ -358,17 +417,46 @@ function animate() {
       world.update(simTime, vehicle.x, vehicle.z, camera);
       audio.update(vehicle.rpm, vehicle.throttle, vehicle.speedKmh);
       rain.update(camera, dt);
+      // 灯光池按「相机」选灯：切到电影视角/自由视角时，倒影跟的是画面而不是车。
+      lampField?.update(
+        camera.position.x,
+        camera.position.z,
+        vehicle,
+        modeNight(settings.time),
+        settings.rain ? 0.85 : 0
+      );
       ui.update(dt);
       trip += Math.abs(vehicle.u) * dt / 1000;
       if (vehicle.speedKmh > topSpeed) topSpeed = vehicle.speedKmh;
       guards(dt);
-      renderer.render(scene, camera);
+      postfx.render(scene, camera, dt);
     } else {
       // 全屏地图（不透明覆盖层）打开时不必再画 3D：省下整帧渲染，地图拖动才不抢主线程。
-      if (!ui.bigMapOpen) renderer.render(scene, camera);
+      if (!ui.bigMapOpen) postfx.render(scene, camera, dt);
     }
   }
   input.endFrame();
+}
+
+function sampleFps(raw: number) {
+  if (document.hidden || !Number.isFinite(raw) || raw <= 0) {
+    fpsWindowTime = 0;
+    fpsWindowFrames = 0;
+    return;
+  }
+  // 切标签页/断点回来会有一帧巨大的 delta；不要让它把接下来 0.5s 的读数砸到个位数。
+  if (raw > 0.25) {
+    fpsWindowTime = 0;
+    fpsWindowFrames = 0;
+    return;
+  }
+  fpsWindowTime += raw;
+  fpsWindowFrames += 1;
+  if (fpsWindowTime < 0.5) return;
+  const fps = fpsWindowFrames / fpsWindowTime;
+  fpsWindowTime = 0;
+  fpsWindowFrames = 0;
+  ui.setFps(fps);
 }
 
 function guards(dt: number) {
@@ -422,7 +510,8 @@ class RainSystem {
       this.positions[i * 3 + 2] = (Math.random() - 0.5) * 130;
     }
     geo.setAttribute('position', new THREE.BufferAttribute(this.positions, 3));
-    const mat = new THREE.PointsMaterial({ color: 0xb8ccdd, size: 0.11, transparent: true, opacity: 0.55, depthWrite: false });
+    // 雨点只做"空气里有水"的暗示：太大太白 + bloom 会变成雪花屏。
+    const mat = new THREE.PointsMaterial({ color: 0x8ea4bb, size: 0.075, transparent: true, opacity: 0.34, depthWrite: false });
     this.points = new THREE.Points(geo, mat);
     this.points.frustumCulled = false;
     this.group.add(this.points);
@@ -433,6 +522,13 @@ class RainSystem {
   setVisible(v: boolean) {
     this.visible = v;
     this.group.visible = v;
+  }
+
+  /** 夜雨光效关闭时雨点恢复原尺寸/原不透明度（没有 bloom 就不必收小）。 */
+  setFxEnabled(v: boolean) {
+    const m = this.points.material as THREE.PointsMaterial;
+    m.size = v ? 0.075 : 0.11;
+    m.opacity = v ? 0.34 : 0.55;
   }
 
   update(camera: THREE.Camera, dt: number) {

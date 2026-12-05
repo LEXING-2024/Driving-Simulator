@@ -94,6 +94,7 @@
               <button id="btn-about" class="link-btn">关于本作</button>
               <button id="btn-map" class="link-btn">城市地图</button>
               <a class="link-btn" href="./car.html" target="_blank" rel="noopener">车辆调试台</a>
+              <a class="link-btn" href="./buildings.html" target="_blank" rel="noopener">建筑展厅</a>
             </div>
 
             <div class="deck-foot"><span>WASD 驾驶 · C 视角</span><span>ESC 暂停</span></div>
@@ -127,6 +128,9 @@
             <span>违章记分</span><b id="hud-points">0</b><span>分</span>
             <span class="fines">罚款 ¥<b id="hud-fine">0</b></span>
           </div>
+          <div class="fps-readout" id="fps-readout" role="status" aria-live="off" aria-label="帧率">
+            <span>FPS</span><b id="hud-fps">--</b>
+          </div>
         </div>
 
         <div class="hud-toast" id="toast"></div>
@@ -136,7 +140,7 @@
             <canvas id="minimap" width="360" height="418"></canvas>
             <div class="minimap-ring"></div>
           </div>
-          <div class="minimap-info"><span id="hud-speedlimit">50</span><small>限速 km/h</small></div>
+          <div class="minimap-info"><span id="hud-speedlimit" class="limit-sign" role="img" aria-label="限速 50 公里每小时" data-digits="2">50</span><small>限速 km/h</small></div>
         </div>
 
         <div class="hud-bottom-right">
@@ -257,6 +261,7 @@
               <select id="set-quality"><option value="low">流畅</option><option value="medium" selected>均衡</option><option value="high">精细</option></select>
             </label>
             <label class="setting"><span>阴影</span><input id="set-shadows" type="checkbox" checked /></label>
+            <label class="setting"><span>夜雨光效</span><input id="set-nightfx" type="checkbox" /></label>
             <label class="setting"><span>雨天</span><input id="set-rain" type="checkbox" /></label>
             <label class="setting"><span>时间</span>
               <select id="set-time"><option value="dusk" selected>黄昏</option><option value="day">正午</option><option value="night">夜晚</option></select>

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>road3 · 路口几何质检图</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #0e1013;
+        color: #d7d7d2;
+        font-family: ui-monospace, "SF Mono", Consolas, monospace;
+      }
+      #c {
+        display: block;
+        cursor: grab;
+      }
+      #c:active {
+        cursor: grabbing;
+      }
+      #hud {
+        position: fixed;
+        left: 18px;
+        top: 14px;
+        font-size: 11px;
+        letter-spacing: 0.06em;
+        color: rgba(220, 220, 212, 0.78);
+        pointer-events: none;
+      }
+      #info {
+        position: fixed;
+        left: 18px;
+        top: 32px;
+        font-size: 10px;
+        letter-spacing: 0.06em;
+        color: rgba(220, 220, 212, 0.45);
+        pointer-events: none;
+      }
+      #keys {
+        position: fixed;
+        right: 18px;
+        top: 14px;
+        font-size: 10px;
+        line-height: 1.6;
+        text-align: right;
+        color: rgba(220, 220, 212, 0.42);
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <div id="hud">road3 加载中…</div>
+    <div id="info"></div>
+    <div id="keys">
+      1 cross · 2 t · 3 multi · 4 ring<br />
+      5 paired · 6 taper · 7 deadend · 8 small<br />
+      g 拓扑 · m 断面弦 · p 标线 · w 人行道
+    </div>
+    <script type="module" src="/src/world/road3/lab3.ts"></script>
+  </body>
+</html>

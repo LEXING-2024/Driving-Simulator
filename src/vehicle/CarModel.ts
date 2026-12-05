@@ -30,6 +30,9 @@ export class CarModel {
   brakeMat: THREE.MeshStandardMaterial;
   headMat: THREE.MeshStandardMaterial;
   reverseMat: THREE.MeshStandardMaterial;
+  /** 车灯光源锚点。LampField 从这里取世界坐标，喂给路面反射与光晕点云。 */
+  headLamps: THREE.Object3D[] = [];
+  tailLamps: THREE.Object3D[] = [];
 
   /** 当前规格（轿车 / SUV），调试台与度量读它 */
   readonly spec: CarSpec;
@@ -296,6 +299,7 @@ export class CarModel {
       lamp.position.set(s * sp.WIDTH * 0.315, sp.light.headY, ZF + 0.001);
       lamp.rotation.y = -s * 0.05;
       inner.add(lamp);
+      this.headLamps.push(lamp);
       // 日行灯条
       const drl = new THREE.Mesh(
         new THREE.BoxGeometry(sp.WIDTH * 0.24, 0.016, 0.012),
@@ -323,10 +327,12 @@ export class CarModel {
       lamp.position.set(s * sp.WIDTH * 0.3, sp.rear.lampY, ZR - 0.001);
       lamp.rotation.y = s * 0.04;
       inner.add(lamp);
+      this.tailLamps.push(lamp);
     }
     const lightBar = new THREE.Mesh(new THREE.BoxGeometry(sp.WIDTH * 0.55, 0.03, 0.012), this.brakeMat);
     lightBar.position.set(0, sp.rear.barY, ZR - 0.001);
     inner.add(lightBar);
+    this.tailLamps.push(lightBar);
     this.reverseMat = new THREE.MeshStandardMaterial({
       color: 0xf4f4e8,
       emissive: 0xffffff,

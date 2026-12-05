@@ -24,7 +24,7 @@ data/raw/
   buildings.json          建筑 way
   islands-nature.json     岛屿/自然地块
   infra.json              基础设施补充
-  districts-zhaoqing.json 肇庆行政区边界
+  districts-zhaoqing.json 肇庆行政区边界（WGS84/CGCS2000；鼎湖区 2026-12-05 由自然资源厅 1:7.5万 鼎湖区图重采）
   osm/                    Overpass 原始响应
   dem/                    DEM 瓦片源
   history/                旧版图层/信号灯等历史快照，仅供回溯

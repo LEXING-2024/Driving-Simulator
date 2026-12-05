@@ -467,11 +467,20 @@ for (const el of bj.elements) {
   const d2 = Math.hypot(cx - 7300, cz + 11500);
   const core = Math.min(d1, d2);
   if (core < 900 && h < 12) h = 12 + hash(String(el.id) + 'h') * 22;
+  const bt = t.building || '';
+  const am = t.amenity || '';
+  let use = 0;
+  if (/^(school|college|university|kindergarten)$/.test(bt) || /^(school|college|university|kindergarten)$/.test(am)) use = 1;
+  else if (/^(hospital|clinic)$/.test(bt) || /^(hospital|clinic)$/.test(am)) use = 2;
+  else if (/^(government|civic|public)$/.test(bt) || /^(townhall|public_building)$/.test(am)) use = 3;
+  else if (bt === 'marketplace' || am === 'marketplace') use = 4;
+  else if (bt === 'parking' || am === 'parking') use = 5;
   buildings.push({
     p: pts,
     h: Math.round(h * 10) / 10,
     k: /commercial|retail|office|hotel/.test(t.building || '') ? 1 : /industrial|warehouse/.test(t.building || '') ? 2 : 0,
     r: Math.round(hash(String(el.id)) * 100) / 100,
+    ...(use ? { u: use } : {}),
   });
 }
 

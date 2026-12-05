@@ -36,6 +36,9 @@ import {
   ROAD_LIFT,
   UNDER_LIFT,
   WALK_LIFT,
+  isVehicleTunnelClass,
+  tunnelClearance,
+  tunnelPortalRamp,
   shoulderWidthFor,
 } from './roadSpec';
 import type { ChunkRect, SurfaceHit } from './roadSpec';
@@ -48,6 +51,7 @@ import { arrowGlyph, emitCrosswalk } from './roadMarkings';
 import { corridorPolygon, expandPad, padGuides, padMedianFills } from './roadPadGeometry';
 import { districtAt as queryDistrict, pickSpawn as querySpawn } from './roadQueries';
 import { emitRoundaboutGeometry } from './roadRoundabout';
+import { loadRoadTopology, matchTopoRoundabout, mouthsFromEntries, topoNodeAt } from './roadTopology';
 import { equalizeCorridorElevations } from './roadCorridors';
 import { buildNodeHeights, type NodeHeightInfo } from './roadNodeHeights';
 import { flattenJunctionHeights } from './roadJunctionFlatten';
@@ -67,6 +71,28 @@ import {
   polySelfIntersects,
   resamplePath,
 } from './roadGeometry';
+import { junctionFace } from './roadJunctionFace';
+
+/**
+ * 路口整板总开关。
+ * 关闭后 buildChunk 不再绘制任何 junctionPlate —— 路口只剩各条 ribbon 自己的端头，
+ * 不会再有 lanes:0（无车道线）的灰补面压在车道线上。用于确认「裸 ribbon」的接缝情况。
+ * 板的数据仍会生成（`this.junctionPlates`），ribbon 裁剪（`clip`）不受影响，可随时改回 true。
+ */
+const PLATES_ENABLED = true;
+
+/**
+ * ribbon 裁到路口面边界。关闭后 ribbon 直接伸进路口中心、与节点面重叠。
+ * **必须与 PLATES_ENABLED 联动**：只在「画了节点面」时才允许裁，
+ * 否则裁掉的那截没人补，路网会断成一根根独立棒子（实测过）。
+ */
+const CLIP_TO_FACE = false;
+
+/** 标线（斑马线/停止线/箭头/导向虚线）。新绘制方法验证期间关闭。 */
+const MARKINGS_ENABLED = false;
+
+/** 新绘制方法：用拓扑 legs 求并集面，替代凸包 plateOutline。 */
+const TOPO_FACE = true;
 
 // 道路规格是独立模块；这里 re-export，保持 Terrain / Props / Vehicle / Stream
 // 现有的 `from './road/RoadNetwork'` 入口不变。
@@ -79,6 +105,31 @@ export {
 } from './roadSpec';
 export type { ChunkRect, SurfaceHit } from './roadSpec';
 
+/**
+ * 沿右侧法线平移折线（米）。只给单向幅的路基垫层用：
+ * 路肩只铺右侧以后，垫层要跟着右移，左侧才不会露出一条深色薄板。
+ * 法线约定与 `geom.addRibbon` 一致：[−dz, dx]（行进方向右侧）。
+ */
+function offsetPath(pts: number[][], off: number): number[][] {
+  if (!off) return pts;
+  const n = pts.length;
+  const out: number[][] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[Math.min(n - 1, i + 1)];
+    const dx = p1[0] - p0[0];
+    const dz = p1[1] - p0[1];
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-6) {
+      out[i] = i > 0 ? out[i - 1] : [pts[i][0], pts[i][1]];
+      continue;
+    }
+    out[i] = [pts[i][0] + (-dz / len) * off, pts[i][1] + (dx / len) * off];
+  }
+  return out;
+}
+
+
 export class RoadNetwork {
   geo: Geo;
   data: WorldFile;
@@ -89,6 +140,8 @@ export class RoadNetwork {
   private tokenByIndex: Tokens[] = [];
   /** buildSlipLanes 追加专用道之前的 token 数；缓存里 junctionInfo 的 tokenIndex 只指向这一段。 */
   private baseTokenCount = 0;
+  /** buildElevations 算出的稳健路基（深路堑收边要在 finalizeProfiles 之后再兜一次，复用同一份）。 */
+  private elevGround: Map<Tokens, number[]> | null = null;
   roadMesh!: THREE.Mesh;
   underMesh!: THREE.Mesh;
   markMesh!: THREE.Mesh;
@@ -99,8 +152,16 @@ export class RoadNetwork {
   groundSampler: ((x: number, z: number) => number) | null = null;
   /** 道路可视分块容器：所有道路网格按玩家位置按需创建/销毁。 */
   readonly group = new THREE.Group();
+  /**
+   * v3 外观层（`src/world/road3/`）。装上之后 `buildChunk` 整个交给它，
+   * 数据/物理（token、sample、碰撞、道具、地形）仍走本类，不受影响。
+   * 由 `World` 在 boot 时按 `?road3=1` 注入。
+   */
+  road3: { buildChunk(rect: ChunkRect): THREE.Group | null } | null = null;
   private mats?: RoadMaterialSet;
   private junctionInfo = new Map<number, JunctionInfo>();
+  /** 拓扑 pairs 合并掉的双幅假腿数（诊断用）。 */
+  private topoPairsMerged = 0;
   /** 路口编号网格与按位置查询；与 junctionInfo 共享同一份 Map 引用。 */
   private junctions: RoadJunctionIndex;
   /** 斑马线“行人上下文”网格：footway 点和建筑中心点，只在首次建路口时填一次。 */
@@ -169,9 +230,18 @@ export class RoadNetwork {
       if (cached) console.warn('[roads] token 缓存不完整，回退完整构建');
       this.buildTokens();
       this.dedupeTokens();
+      // 同向重复映射要在减半之前剔掉：两条 14.6m 全宽叠在 3m 内时，
+      // 先减半只会把其中一条变成 7.3m，另一条还是 14.6m，重叠照旧（T1）。
+      this.dropParallelDuplicates();
       this.splitSharedWidthRoads();
+      // 同名全宽双线：OSM 把同一条街的两个方向各画了一条 14.6m 全宽 way，中心线只差 3~6m。
+      // 减半判据（20/80 分位）会因为两端分开而整条拒绝，结果两条全宽直接叠在一起。
+      // 这里只处理「两幅都是 ≥10m 的多车道、同层、同名」的叠合对：各砍一半 → 合成一条 4 车道。
+      this.splitOverlappingTwins();
       this.dedupeCoincidentTokens();
       this.mergeOverlappingCarriageways();
+      // 合并把对向幅并成一条后，被砍半的那条可能已经没有对幅了，量一下再还原。
+      this.restoreOrphanHalves();
       mark('tokens');
       this.resampleTokens(10);
       this.splitAtNodes();
@@ -184,6 +254,17 @@ export class RoadNetwork {
       mark('resample');
       this.buildElevations();
       this.buildCorridors();
+      this.alignParallelBridgeDecks();
+      this.relieveBridgeApproachGrades();
+      this.finalizeProfiles();
+      // 全局限坡会按 hardMax 把抬起来的路段重新压回地里（山区盘山路一开始就是
+      // 这样被留在山肚子里的），所以收口必须在它之后再兜一次；此时路口统一/
+      // 拉平还没跑，端点被抬起也不会和相邻道路打架。
+      this.closeDeepCuts(this.elevGround, '收口');
+      this.elevGround = null;
+      // 密采样 token 的单点“针尖”要在这里收口：baseTokens 是在上面这行之后拍快照的，
+      // 放到 buildSurface 之后改就进不了 bake（qa 读的正是 baseTokens）。
+      this.limitLocalSpikes();
       mark('elevations');
     }
     this.buildConnections();
@@ -216,12 +297,26 @@ export class RoadNetwork {
       this.weldBridgeEnds();
       this.buildSlipLanes();
     }
+    // 路口统一/拉平/桥头焊接之后仍可能因为“按 30~42m 平滑窗抬升”在窗口边缘留下
+    // 几米的短坡，这里在出几何之前只做局部台阶扩散（不整体重限坡，避免改走进口标高）。
+    this.finalizeProfiles(true);
+    // 最后一个能改山岭洞门标高的 pass：桥面/引道/路口收口都已完成，
+    // 这里把“隧道端—对接臂端”的残余高差焊掉。热启动直接用 bake 结果，不能重焊。
+    if (!restored) this.weldTunnelPortals();
     mark('junctions');
     this.buildSurface();
     // 进口口袋要在 surface 之后：它要用真实 segs 判断“这一侧有没有别的车行道”，
     // 追加 token 后再补一次 seg 索引，车辆才能压上去。
     this.buildApproachPockets();
     for (const t of this.pocketTokens) this.indexTokenSurface(t);
+    // 口袋会在进口处插点并重写 elev（但不补纵断面），是最后一批“≤8m 内 2m 跳变”
+    // 的来源（实测 14 处，全部落在 trunk 进口）。这里再收一次局部台阶，
+    // 只摊平窗口内部、两端不动，不会把路口进口标高改走。
+    this.finalizeProfiles(true);
+    // 最后一道：路口拉平 / 整板之后仍会有单点“针尖”被重新造出来（实测 33662 的
+    // 7.2m/2.2m），这里再摊平一次。bake 导出的 baseTokens 持有的是同一批对象，
+    // 这一步的改动会一起写进 road-bake.json.gz。
+    this.limitLocalSpikes();
     // 整板的标高要采真实路面（this.sample 依赖 buildSurface 建好的 segs/grid），
     // 所以这两步必须排在 buildSurface 之后。
     this.snapGroundPaths();
@@ -243,6 +338,9 @@ export class RoadNetwork {
     geo: Geo,
     options: { store?: JunctionBakeStore; forceRebuild?: boolean } = {}
   ): Promise<RoadNetwork> {
+    // 拓扑实体必须在 buildRoundabouts 之前就绪：bake 导出页直接调 create，
+    // 不经过 World.build，所以加载放这里而不是 World。
+    await loadRoadTopology();
     const store = options.store ?? DefaultJunctionStore;
     // 在构造前固定 key：构造过程会往 geo.world.junctions 追加合成路口群，
     // 构造后再算 key 会和下次启动时不一致。
@@ -591,23 +689,36 @@ export class RoadNetwork {
             }
             return best;
           };
-          const samples: number[] = [];
-          for (let k = 0; k <= 8; k++) {
-            const idx = Math.round((k / 8) * (A.p.length - 1));
-            samples.push(segDist(A.p[idx][0], A.p[idx][1], B.p));
+          // 两个方向各取 10 个采样点，用 20/80 分位判「整段都并排」：
+          // 旧写法只看 A→B 的中位距，一条长 way 只要中段贴着就被整条减半，
+          // 两端分开 15~21m 的那一段就成了孤零零的 2 车道（实测 27 条主干路，
+          // 四莲公路/永安大道/迎宾路/商业大道全在内）。
+          const dsAB: number[] = [];
+          const dsBA: number[] = [];
+          for (let k = 0; k <= 10; k++) {
+            const ia = Math.round((k / 10) * (A.p.length - 1));
+            dsAB.push(segDist(A.p[ia][0], A.p[ia][1], B.p));
+            const ib = Math.round((k / 10) * (B.p.length - 1));
+            dsBA.push(segDist(B.p[ib][0], B.p[ib][1], A.p));
           }
-          samples.sort((p, q) => p - q);
-          const dmin = samples[Math.floor(samples.length / 2)];
-          // 并排的两幅必须真正靠得很近才算“同一条街的两幅”：中心线间距要小于
-          // 两幅半宽之和再留一点余量。超过就是两条独立的路，不能减半。
-          // 对向单行（o=1）的两幅是分离式主干路，OSM 常把整条路的 lanes/width
-          // 原样写给每一幅（实测 2574/2482 各 14.6、间距 15.5，铺出来是 30m 黑板），
-          // 这种也按半幅处理；此时允许的间距放宽到半宽和 +9m。
-          const bothOneway = A.o === 1 && B.o === 1;
-          // 不再要求“两端走向相反”：OSM way 的节点顺序与单行方向无关，实测 2574/2482
-          // 两条对向幅的节点顺序是同向的（dot≈+1），卡符号会把整条 30m 宽的黑板留下。
-          const maxGap = bothOneway ? (A.w + B.w) / 2 + 9 : (A.w + B.w) / 2 - 1;
-          if (dmin < 4 || dmin > maxGap) continue;
+          dsAB.sort((p, q) => p - q);
+          dsBA.sort((p, q) => p - q);
+          const q20 = (a: number[]) => a[Math.floor((a.length - 1) * 0.2)];
+          const q80 = (a: number[]) => a[Math.floor((a.length - 1) * 0.8)];
+          // 并排的两幅必须真的叠在一起才算“同一条街的两幅被写了全宽”：中心线间距要小于
+          // 两幅半宽之和（再留 1m 余量）。超过就是两条各自独立的分离式车行道，不能减半。
+          // 反例（2026-12-03 用户报“东进大道只有 2 车道”）：东进大道 7666/9094、12891/13191
+          // 两幅各 14.6m/4 车道、中心线相距 20~24m（中间 7m 中央绿化带），属于真·单向四车道。
+          // 旧写法把 o=1 的允许间距放宽到半宽和 +9m，实测全图 3947 条 token（占 7%，
+          // 迎宾大道/商业大道/工业大道这些主干路全在内）被砍成 7.3m/2 车道。
+          // 不再要求“两端走向相反”：OSM way 的节点顺序与单行方向无关。
+          const maxGap = (A.w + B.w) / 2 - 1;
+          // 20 分位 <4 = 首尾相接（同一条路的两段），不是并排；80 分位超 maxGap = 至少有
+          // 一段分开，整条减半会在那一段造出假 2 车道。
+          if (q20(dsAB) < 4 || q20(dsBA) < 4) continue;
+          if (q80(dsAB) > maxGap || q80(dsBA) > maxGap) continue;
+          // 已经是半幅（l<3）的不再砍第二次：14.6/2 → 7.3/1 会造出 laneW 7.28 的假断面（S1）。
+          if (A.l < 3 || B.l < 3) continue;
           for (const t of [A, B]) {
             t.w = Math.max(6.2, t.w / 2);
             t.l = Math.max(1, Math.round(t.l / 2));
@@ -617,6 +728,82 @@ export class RoadNetwork {
       }
     }
     if (halved.size) console.info(`[roads] ${halved.size} 条对向车道按半幅宽处理`);
+  }
+
+  /**
+   * 同名全宽双线减半。
+   *
+   * `splitSharedWidthRoads` 用 20/80 分位判整条 way：只要两端有一处分得比半宽和还远
+   * 就整条拒绝，免得把真·分离式主干路（两幅各 14.6、中距 18~21m）砍成假 2 车道。
+   * 但反过来也有另一种数据：同一条街两个方向各画了一条 14.6m 全宽 way，中心线只差
+   * 3~6m —— 两条路面直接叠在一起，20/80 分位会判“两端分开”而放过（实测 T1 的
+   * 吉庆大道 11974/8965、永利大道 13920/13921、幸福路 4824/4825）。
+   *
+   * 这里只收「两幅都 ≥10m 的多车道、同层、同名（或一方无名）」的叠合对：
+   * 各砍一半，等于把两条全宽双线还原成一条 4 车道。窄于 10m 的（匝道、支路）
+   * 不动 —— 分流鼻端主线与匝道共用铺装是真实拓扑，不是重复。
+   */
+  private splitOverlappingTwins() {
+    const cell = 48;
+    const grid = new Map<string, Set<Tokens>>();
+    for (const t of this.tokens) {
+      if (t.p.length < 2 || t.ra || t.b || t.u) continue;
+      if (t.w < 10) continue;
+      const step = Math.max(1, Math.floor(t.p.length / 12));
+      for (let i = 0; i < t.p.length; i += step) {
+        const k = `${Math.floor(t.p[i][0] / cell)},${Math.floor(t.p[i][1] / cell)}`;
+        let s = grid.get(k);
+        if (!s) grid.set(k, (s = new Set()));
+        s.add(t);
+      }
+    }
+    const done = new Set<Tokens>();
+    let fixed = 0;
+    for (const A of this.tokens) {
+      if (A.w < 10 || done.has(A) || A.ra || A.b || A.u || A.p.length < 2) continue;
+      const cands = new Set<Tokens>();
+      const step = Math.max(1, Math.floor(A.p.length / 12));
+      for (let i = 0; i < A.p.length; i += step) {
+        const gx = Math.floor(A.p[i][0] / cell), gz = Math.floor(A.p[i][1] / cell);
+        for (let ax = gx - 1; ax <= gx + 1; ax++) {
+          for (let az = gz - 1; az <= gz + 1; az++) {
+            const s = grid.get(`${ax},${az}`);
+            if (s) for (const b of s) if (b !== A) cands.add(b);
+          }
+        }
+      }
+      for (const B of cands) {
+        if (done.has(B) || B.w < 10 || B.ra || B.b || B.u) continue;
+        // 已经减半过的（l=2）不再减第二次，否则 14.6/2 会变成 7.3/1（S1 laneW 7.28）。
+        if (A.l < 3 || B.l < 3) continue;
+        if (A.n && B.n && A.n !== B.n) continue;
+        if ((A.layer ?? 0) !== (B.layer ?? 0)) continue;
+        if (Math.abs(A.w - B.w) > 2) continue;
+        // 同向、反向都收：同向两条 14.6m 完全叠在一起（吉庆大道 11975/9162）时，
+        // 各砍一半至少把“26m 宽的双层沥青”还原成一条 14.6m 的 4 车道；
+        // 反向双幅（幸福路 4824/4825）同样是各画全宽。
+        const gap = (A.w + B.w) / 2 - 1;
+        // 取 A 的 7 个采样点量到 B 的中位距：落在 [2, gap] 才算并排叠合。
+        const ds: number[] = [];
+        for (let k = 1; k <= 7; k++) {
+          const p = A.p[Math.round((k / 8) * (A.p.length - 1))];
+          ds.push(this.nearestOnToken(B, p[0], p[1]).d);
+        }
+        ds.sort((x, y) => x - y);
+        const med = ds[3];
+        if (med < 2 || med > Math.min(gap, 6.5)) continue;
+        for (const t of [A, B]) {
+          t.w = Math.max(6.2, t.w / 2);
+          t.l = Math.max(1, Math.round(t.l / 2));
+          t.laneW = t.w / Math.max(1, t.l);
+          t.maxHalf = t.w / 2;
+          done.add(t);
+        }
+        fixed++;
+        break;
+      }
+    }
+    if (fixed) console.info(`[roads] 同名全宽双线减半 ${fixed} 对`);
   }
 
   /**
@@ -691,6 +878,141 @@ export class RoadNetwork {
       this.tokens = this.tokens.filter((t) => !drop.has(t));
       console.info(`[roads] 几何去重 ${drop.size} 条`);
     }
+  }
+
+  /**
+   * 同向重复映射（T1）：OSM 里同一段路被画了两遍（不同 way、中心线相距 1~3m），
+   * 两条都按全宽铺，路面直接叠住、车道线互相盖。`dedupeCoincidentTokens` 只抓
+   * 中心线 <2.5m 的，`mergeOverlappingCarriageways` 只抓反向的，同向这几对一直漏到烘焙里。
+   *
+   * 判据与 tools/qa-map.mjs 的 T1 一致：**两个方向**都有 ≥40% 的采样点落在对方路面内
+   * （离对方中心线 < 半宽-1.5m）。只删一条：留宽的，宽度相同留长的，再相同留有名字的。
+   */
+  private dropParallelDuplicates() {
+    const cell = 60;
+    const grid = new Map<string, Set<Tokens>>();
+    for (const t of this.tokens) {
+      if (t.p.length < 2 || t.ra) continue;
+      const step = Math.max(1, Math.floor(t.p.length / 12));
+      for (let i = 0; i < t.p.length; i += step) {
+        const k = `${Math.floor(t.p[i][0] / cell)},${Math.floor(t.p[i][1] / cell)}`;
+        let s = grid.get(k);
+        if (!s) grid.set(k, (s = new Set()));
+        s.add(t);
+      }
+    }
+    const drop = new Set<Tokens>();
+    const frac = (P: Tokens, Q: Tokens) => {
+      if (Q.maxHalf < 2) return 0;
+      let inside = 0;
+      let total = 0;
+      for (let i = 0; i < P.p.length; i += 2) {
+        const d = this.nearestOnToken(Q, P.p[i][0], P.p[i][1]).d;
+        total++;
+        if (d < Q.maxHalf - 1.5) inside++;
+      }
+      return total ? inside / total : 0;
+    };
+    for (const A of this.tokens) {
+      if (A.p.length < 2 || A.ra || drop.has(A)) continue;
+      const cands = new Set<Tokens>();
+      const step = Math.max(1, Math.floor(A.p.length / 12));
+      for (let i = 0; i < A.p.length; i += step) {
+        const gx = Math.floor(A.p[i][0] / cell), gz = Math.floor(A.p[i][1] / cell);
+        for (let ax = gx - 1; ax <= gx + 1; ax++) {
+          for (let az = gz - 1; az <= gz + 1; az++) {
+            const s = grid.get(`${ax},${az}`);
+            if (s) for (const b of s) if (b !== A) cands.add(b);
+          }
+        }
+      }
+      for (const B of cands) {
+        if (drop.has(A) || drop.has(B)) continue;
+        if (A.id > B.id) continue; // 每对只处理一次
+        if (A.n && B.n && A.n !== B.n) continue;
+        // 跨线桥/高架与地面路本来就会投影重叠，不能当重复删掉。
+        if ((A.layer ?? 0) !== (B.layer ?? 0)) continue;
+        if (Math.abs(A.w - B.w) > 6) continue;
+        if (Math.abs(A.d - B.d) > Math.max(100, 0.5 * Math.max(A.d, B.d))) continue;
+        if (frac(A, B) < 0.4 || frac(B, A) < 0.4) continue;
+        const keepA =
+          A.w > B.w + 0.4
+            ? true
+            : A.w < B.w - 0.4
+              ? false
+              : A.d > B.d + 1
+                ? true
+                : A.d < B.d - 1
+                  ? false
+                  : !!(A.n && !B.n);
+        drop.add(keepA ? B : A);
+      }
+    }
+    if (!drop.size) return;
+    this.tokens = this.tokens.filter((t) => !drop.has(t));
+    console.info(`[roads] 同向重复映射 ${drop.size} 条`);
+  }
+
+  /**
+   * S2 兜底：`splitSharedWidthRoads` 是按整条 way 的 20/80 分位配对的，分位仍可能在
+   * 少数段落失真（或对幅被 dedupe / merge 换成了别的 token）。这里按 qa 的 S2 判据
+   * 复核：减半后的 token 若在 `(wA+wB)/2-1` 内找不到同名、原始宽度 ≥1.4× 的对幅，
+   * 就把宽度还原成 OSM 原值 —— 否则主干路会出现“孤零零一条 2 车道”。
+   */
+  private restoreOrphanHalves() {
+    const cell = 64;
+    const grid = new Map<string, Set<Tokens>>();
+    for (const t of this.tokens) {
+      if (t.p.length < 2) continue;
+      const step = Math.max(1, Math.floor(t.p.length / 12));
+      for (let i = 0; i < t.p.length; i += step) {
+        const k = `${Math.floor(t.p[i][0] / cell)},${Math.floor(t.p[i][1] / cell)}`;
+        let s = grid.get(k);
+        if (!s) grid.set(k, (s = new Set()));
+        s.add(t);
+      }
+    }
+    let fixed = 0;
+    for (const t of this.tokens) {
+      const src = this.defOf(t);
+      if (!src || !(src.w > 0)) continue;
+      if (!(t.w < src.w - 0.4 && t.w <= src.w * 0.56)) continue;
+      // 只在**一个**采样点找到对幅不算数：双幅路在路口处两幅会收拢到 13m 以内，
+      // 曾经因此把 20m 中距的分幅判成“有对幅”，减半就留了下来（S2 残留 8 条）。
+      // 要求 5 个采样点里至少 3 个都能在同侧找到对幅。
+      let hits = 0;
+      for (const f of [0.2, 0.35, 0.5, 0.65, 0.8]) {
+        const pt = t.p[Math.round(f * (t.p.length - 1))];
+        const gx = Math.floor(pt[0] / cell), gz = Math.floor(pt[1] / cell);
+        let ok = false;
+        for (let ax = gx - 1; ax <= gx + 1 && !ok; ax++) {
+          for (let az = gz - 1; az <= gz + 1 && !ok; az++) {
+            const s = grid.get(`${ax},${az}`);
+            if (!s) continue;
+            for (const o of s) {
+              if (o === t) continue;
+              if (o.n && t.n && o.n !== t.n) continue;
+              const os = this.defOf(o);
+              const ow = os && os.w > 0 ? os.w : o.w;
+              if (ow < t.w * 1.4) continue;
+              const maxGap = (src.w + ow) / 2 - 1;
+              if (this.nearestOnToken(o, pt[0], pt[1]).d <= maxGap) {
+                ok = true;
+                break;
+              }
+            }
+          }
+        }
+        if (ok) hits++;
+      }
+      if (hits >= 3) continue;
+      t.w = src.w;
+      t.l = src.l;
+      t.laneW = t.w / Math.max(1, t.l);
+      t.maxHalf = t.w / 2;
+      fixed++;
+    }
+    if (fixed) console.info(`[roads] 减半孤幅还原 ${fixed} 条`);
   }
 
   /**
@@ -1516,6 +1838,7 @@ export class RoadNetwork {
     for (const t of this.tokens) {
       ground.set(t, robustGround(t.p, Math.max(1, t.w / 2), (x, z) => this.geo.groundAt(x, z)));
     }
+    this.elevGround = ground;
     const chains = this.buildChains(ground);
     // 路网级纵坡松弛：单条 way 两端都钉在地面时，可能出现"30m 爬 17m"的几何无解段。
     // 现实里这是高架/路堤，不是 58% 的坡——把节点标高在路网图上互相让一点，
@@ -1606,6 +1929,7 @@ export class RoadNetwork {
     // 下沉隧道的 OSM 范围又通常只标闭口段，旧写法把敞开引道塞进闭口段里，
     // 洞顶于是高过地面。这里按“整条隧道”统一分类、统一纵断面。
     const tunnelStats = this.fitTunnelRuns(ground);
+    this.wireStepPortals();
     tunnelCoverWarn += tunnelStats.coverWarn;
 
     // ---- 掉头弧：短、单向，跟地面但限坡 ----
@@ -1647,53 +1971,20 @@ export class RoadNetwork {
     }
     if (extreme) console.info(`[roads] 极端填挖兜底 ${extreme} 条`);
 
-    // ---- 深路堑收边：机动车道不该有 >10m 的裸挖方 ----
+    // ---- 深路堑收边：所有地面道路都不该有几十米的裸挖方 ----
     // 东进大道 id=1588：1229m 里 36 个点压在 14~23m 深的山体里，u=0、tunnelKind 空、
     // trench 也空 —— 既不是隧道也不是下沉槽。OSM 没给 tunnel 标签，fitAlignment 又只能
     // 按 5% 限坡爬，跟不上这一段 10% 的山体抬升，路就被留在山肚子里；Terrain 随后
     // 沿路基挖方，切出一条 20m 深的峡谷。真实世界这种地形要么打隧道、要么展线，
     // 不会直着切山。这里把挖深压到 10m 以内，多出来的高差交给限坡摊到两端。
+    //
+    // 2026-12-04：原先只治 motorway/trunk/primary/secondary，注释写"乡道、步道、
+    // 盘山路允许深挖方"。实测全图 881 条 token 挖深 >12m，其中 tertiary/unclassified/
+    // residential/path 占绝大多数（鼎湖山问鼎路 elev 比 DEM 低 43.8m），Terrain 沿
+    // 路基压出来的不是"深挖方"而是 30~40m 高的竖直崖壁（玩家报"山体笔直上天"）。
+    // 现在按等级统一收口：机动车道 10m，步道/骑行道 14m（人行小径允许更陡的切坡）。
     // 桥、隧、下沉隧道引道（trench）一律不动。
-    let deepCut = 0;
-    for (const t of this.tokens) {
-      // 注意：`t.trench` 可能是全 0 的数组（lowerTunnelApproach 会给沿线的每条都
-      // 建一份痕迹数组），空数组在 JS 里也是 truthy —— 直接判 `t.trench` 会把整条
-      // 路跳过。只认真正挖过 0.5m 以上的。
-      if (t.trench && Math.max(...t.trench) > 0.5) continue;
-      if (t.b || t.u || t.tunnelKind || t.ra || t.uturn) continue;
-      // 不能直接 `t.elev.length !== t.p.length` 就 continue —— attachToRing /
-      // clipAtRoundabout 会给 p 插点而 elev 只补了首值，长度不一致的正是这种
-      // 被处理过的进口段（1588 就是）。短的按末值补齐再算，不要让整条漏掉。
-      if (!t.elev || t.p.length < 4) continue;
-      while (t.elev.length < t.p.length) t.elev.push(t.elev[t.elev.length - 1] ?? 0);
-      t.elev.length = t.p.length;
-      // 只治主干道（motorway/trunk/primary/secondary）。这才是"该高不高"会被一眼
-      // 看出来的地方；乡道、步道、盘山路允许深挖方，不要一起动。
-      if (!/^(motorway|trunk|primary|secondary)$/.test(t.c)) continue;
-      const g = ground.get(t);
-      if (!g) continue;
-      // 逐点算 DEM 并存下来复用。1588 最深的那几个点在 i=1~4（240m 长直段上地面
-      // 陡升 24m），任何等间隔抽样都会跳过它们；实测 step=5 时一点都没被抬，
-      // 而按 i=0 的值稀疏回填还会把 i=1~4 反过来压低。
-      // 只对主干道做，量级是几千条 × 几十点，可以承受。
-      const hAt: number[] = new Array(g.length);
-      let worstH = 0;
-      for (let i = 0; i < g.length; i++) {
-        const h = Math.max(g[i], this.geo.heightAt(t.p[i][0], t.p[i][1]));
-        hAt[i] = h;
-        worstH = Math.max(worstH, h - t.elev[i]);
-      }
-      if (worstH <= 10) continue;
-      const s = stationsOf(t.p);
-      const e = t.elev.slice();
-      for (let i = 0; i < e.length; i++) e[i] = Math.max(e[i], hAt[i] - 10);
-      // 抬完之后再限坡；限坡会把个别点重新压回地里，最后再兜一次底。
-      const after = hardLimitProfile(s, e, roadSpec(t.c).hardMax ?? 0.12);
-      for (let i = 0; i < after.length; i++) after[i] = Math.max(after[i], hAt[i] - 10);
-      t.elev = after;
-      deepCut++;
-    }
-    if (deepCut) console.info(`[roads] 深路堑收边 ${deepCut} 条（挖深 >10m 的机动车道压回 10m 内）`);
+    this.closeDeepCuts(ground, '初算');
 
     // ---- 最终硬限坡：构造物/接缝都算完后，按各等级物理极限再投影一次 ----
     // 桥、隧不参与地面道路的 hardMax，但也不能放任两端高差把桥面拉成 300% 的斜墙：
@@ -1779,6 +2070,466 @@ export class RoadNetwork {
   private buildCorridors() {
     equalizeCorridorElevations(this.tokens, this.geo);
   }
+
+  /**
+   * 桥头短引道坡度舒缓。
+   *
+   * OSM 常把一条辅路在路口处切成两段，桥头那一小段只有 30~60m，
+   * 却要独自消化 2~3m 的桥头抬升，结果形成 6%~8% 的陡坡，
+   * 与旁边已经提前起坡的主线形成很大的视觉高差（大冲东进大道辅路就是这种）。
+   *
+   * 这里只处理「短于 90m、坡度明显超过设计值、另一端是路口」的地面引道：
+   * 把上游路口整体抬高，再把抬升量沿相交道路按 120m 渐收；
+   * 引道本身按全长渐收，桥头端点保持不动，所以不动桥面净空。
+   */
+  private relieveBridgeApproachGrades() {
+    const ends = new Map<string, { t: Tokens; i: number }[]>();
+    const bridgeEnd = new Set<string>();
+    for (const t of this.tokens) {
+      if (!t.elev || t.elev.length !== t.p.length || t.p.length < 2) continue;
+      for (const atStart of [true, false]) {
+        const i = atStart ? 0 : t.p.length - 1;
+        const k = this.endKey(t, atStart);
+        const list = ends.get(k) ?? [];
+        list.push({ t, i });
+        ends.set(k, list);
+        if (t.b && !t.u) bridgeEnd.add(k);
+      }
+    }
+    if (!bridgeEnd.size) return;
+
+    const lifts = new Map<string, number>();
+    for (const t of this.tokens) {
+      if (t.b || t.u || t.ra || t.uturn || t.p.length < 2) continue;
+      if (!t.elev || t.elev.length !== t.p.length) continue;
+      const n = t.p.length;
+      const s = stationsOf(t.p);
+      const d = s[n - 1] - s[0];
+      // 只治短引道；长引道本来就能把高差摊开。
+      if (d < 8 || d > 90) continue;
+      const spec = roadSpec(t.c);
+      const threshold = Math.max(0.045, (spec.maxGrade ?? 0.05) * 0.9);
+      for (const atStart of [true, false]) {
+        const iB = atStart ? 0 : n - 1;
+        const kB = this.endKey(t, atStart);
+        if (!bridgeEnd.has(kB)) continue;
+        const iO = atStart ? n - 1 : 0;
+        const kO = this.endKey(t, !atStart);
+        if ((ends.get(kO)?.length ?? 0) < 2) continue;
+        const grade = (t.elev[iB] - t.elev[iO]) / d;
+        if (grade <= threshold) continue;
+        // 目标 2.5%：既不明显改变桥头标高，也避免把路口抬成一座小土山。
+        const delta = Math.min(2.2, (grade - 0.025) * d);
+        if (delta < 0.25) continue;
+        lifts.set(kO, Math.max(lifts.get(kO) ?? 0, delta));
+      }
+    }
+    if (!lifts.size) return;
+
+    const touched = new Set<Tokens>();
+    for (const [k, delta] of lifts) {
+      for (const e of ends.get(k) ?? []) {
+        const t = e.t;
+        if (t.b || t.u || t.ra || t.uturn) continue;
+        if (!t.elev || t.elev.length !== t.p.length) continue;
+        const n = t.p.length;
+        const s = stationsOf(t.p);
+        const total = s[n - 1] - s[0];
+        if (total < 1) continue;
+        // 如果这条 token 的另一端就是桥头，抬升必须在桥头收为零。
+        const oppKey = this.endKey(t, e.i !== 0);
+        const taper = bridgeEnd.has(oppKey) ? total : Math.min(120, total);
+        for (let j = 0; j < n; j++) {
+          const dist = Math.abs(s[j] - s[e.i]);
+          if (dist >= taper) continue;
+          const w = 1 - smoothstep(0, taper, dist);
+          if (w <= 0) continue;
+          t.elev[j] += delta * w;
+          touched.add(t);
+        }
+      }
+    }
+    for (const t of touched) {
+      let mx = 0;
+      for (let i = 0; i < t.p.length; i++) {
+        const g = this.geo.heightAt(t.p[i][0], t.p[i][1]) - ROAD_LIFT;
+        const d = t.elev[i] - g;
+        if (d > mx) mx = d;
+      }
+      t.fill = mx;
+    }
+    console.info(`[roads] 桥头短引道舒缓 ${lifts.size} 个节点 / ${touched.size} 条`);
+  }
+
+  /**
+   * 同一路名的平行桥面找平（对向幅/双幅桥）。
+   *
+   * `fitBridge` 是按每条 token 各自的地面/水面净空独立拟合的，两条并排的
+   * 对向幅桥会各自起拱：大冲东进大道 8930/8932 东端桥台实测 10.62 vs 8.48，
+   * 相差 2.14m；桥头引道也因此一个高一个低。这里只**抬高较低的那条**，
+   * 不降低较高桥（避免减少净空），并把抬高量沿相邻地面引道按 120m 渐收。
+   *
+   * 只配对：同名、同等级、同宽度、同 layer、都是单行桥、平行且中心距 4~40m、
+   * 纵向重叠 >40m。高差 >4.0m 的视为不同结构，不碰。
+   */
+  private alignParallelBridgeDecks() {
+    const bridges = this.tokens.filter(
+      (t) =>
+        t.b === 1 &&
+        !t.u &&
+        !t.ra &&
+        !t.uturn &&
+        !!t.n &&
+        t.o === 1 &&
+        t.p.length >= 2 &&
+        !!t.elev &&
+        t.elev.length === t.p.length,
+    );
+    if (bridges.length < 2) return;
+    const groups = new Map<string, Tokens[]>();
+    for (const t of bridges) {
+      const k = `${t.n}|${t.c}|${Math.round(t.w * 2)}|${t.layer ?? 0}`;
+      const arr = groups.get(k);
+      if (arr) arr.push(t);
+      else groups.set(k, [t]);
+    }
+    const stations = (t: Tokens) => {
+      const s = [0];
+      for (let i = 1; i < t.p.length; i++) {
+        s.push(s[i - 1] + Math.hypot(t.p[i][0] - t.p[i - 1][0], t.p[i][1] - t.p[i - 1][1]));
+      }
+      return s;
+    };
+    const nearest = (t: Tokens, x: number, z: number) => {
+      let best = { d: Infinity, y: 0 };
+      for (let i = 0; i < t.p.length - 1; i++) {
+        const ax = t.p[i][0], az = t.p[i][1];
+        const bx = t.p[i + 1][0], bz = t.p[i + 1][1];
+        const dx = bx - ax, dz = bz - az;
+        const l2 = dx * dx + dz * dz || 1;
+        let u = ((x - ax) * dx + (z - az) * dz) / l2;
+        u = u < 0 ? 0 : u > 1 ? 1 : u;
+        const d = Math.hypot(x - (ax + dx * u), z - (az + dz * u));
+        if (d < best.d) best = { d, y: t.elev[i] + (t.elev[i + 1] - t.elev[i]) * u };
+      }
+      return best;
+    };
+    const smooth = (a: number[]) => {
+      if (a.length < 3) return a.slice();
+      const out = a.slice();
+      for (let i = 1; i < a.length - 1; i++) out[i] = (a[i - 1] + a[i] * 2 + a[i + 1]) / 4;
+      out[0] = a[0];
+      out[a.length - 1] = a[a.length - 1];
+      return out;
+    };
+    const canGrade = (t: Tokens, delta: number[], maxGrade: number) => {
+      const s = stations(t);
+      for (let i = 0; i < t.p.length - 1; i++) {
+        const ds = s[i + 1] - s[i];
+        if (ds < 0.5) continue;
+        // 只约束“找平新增”的坡度，不拿原有纵坡否决：桥面本身可能是 9% 的
+        // 既有陡坡，要求整条都 ≤8% 会让所有这类桥永远配不上对，而这正是
+        // 用户看到“平行桥面一高一低”的原因。新增坡度 ≤ 允许坡度即可。
+        const gAdd = Math.abs(delta[i + 1] - delta[i]) / ds;
+        if (gAdd > maxGrade * 1.05) return false;
+      }
+      return true;
+    };
+    // 把抬升量本身压成可行纵坡：最近点采样会在个别点跳 0.5m，直接抬高会
+    // 在桥面上留下一道 20% 的折角。这里对 delta 做双向限坡，保留中段抬升。
+    const limitDelta = (t: Tokens, delta: number[], maxGrade: number) => {
+      const s = stations(t);
+      const out = delta.slice();
+      for (let pass = 0; pass < 4; pass++) {
+        for (let i = 1; i < out.length; i++) {
+          const cap = maxGrade * Math.max(0.5, s[i] - s[i - 1]);
+          if (out[i] - out[i - 1] > cap) out[i] = out[i - 1] + cap;
+        }
+        for (let i = out.length - 2; i >= 0; i--) {
+          const cap = maxGrade * Math.max(0.5, s[i + 1] - s[i]);
+          if (out[i] - out[i + 1] > cap) out[i] = out[i + 1] + cap;
+        }
+      }
+      return out.map((v) => Math.max(0, v));
+    };
+    const touched = new Set<Tokens>();
+    let pairs = 0;
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      for (let ai = 0; ai < list.length; ai++) {
+        for (let bi = ai + 1; bi < list.length; bi++) {
+          const A = list[ai], B = list[bi];
+          if (Math.abs(A.w - B.w) > 1.5) continue;
+          if (A.p.length < 2 || B.p.length < 2) continue;
+          const ax = A.p[A.p.length - 1][0] - A.p[0][0];
+          const az = A.p[A.p.length - 1][1] - A.p[0][1];
+          const bx = B.p[B.p.length - 1][0] - B.p[0][0];
+          const bz = B.p[B.p.length - 1][1] - B.p[0][1];
+          const al = Math.hypot(ax, az) || 1;
+          const bl = Math.hypot(bx, bz) || 1;
+          const ux = ax / al, uz = az / al;
+          if (Math.abs(ux * (bx / bl) + uz * (bz / bl)) < 0.94) continue;
+          if (A.bb && B.bb) {
+            if (A.bb[2] < B.bb[0] - 40 || B.bb[2] < A.bb[0] - 40) continue;
+            if (A.bb[3] < B.bb[1] - 40 || B.bb[3] < A.bb[1] - 40) continue;
+          }
+          const ds: number[] = [];
+          const gaps: number[] = [];
+          for (let k = 0; k <= 8; k++) {
+            const p = A.p[Math.round((k / 8) * (A.p.length - 1))];
+            const q = nearest(B, p[0], p[1]);
+            ds.push(q.d);
+            gaps.push(q.y - A.elev[Math.round((k / 8) * (A.p.length - 1))]);
+          }
+          ds.sort((p, q) => p - q);
+          const dmed = ds[4];
+          if (dmed < 4 || dmed > 40) continue;
+          const maxGap = Math.max(...gaps.map(Math.abs));
+          if (maxGap < 0.35 || maxGap > 4.0) continue;
+          // 纵向重叠：B 的两端投影到 A 的走向上，与 A 的全长求交。
+          const proj = (x: number, z: number) => (x - A.p[0][0]) * ux + (z - A.p[0][1]) * uz;
+          const b0 = proj(B.p[0][0], B.p[0][1]);
+          const b1 = proj(B.p[B.p.length - 1][0], B.p[B.p.length - 1][1]);
+          if (Math.min(al, Math.max(b0, b1)) - Math.max(0, Math.min(b0, b1)) < 40) continue;
+          const rawA = A.p.map((p, i) => {
+            const q = nearest(B, p[0], p[1]);
+            return q.d <= dmed + 18 ? Math.max(0, q.y - A.elev[i]) : 0;
+          });
+          const rawB = B.p.map((p, i) => {
+            const q = nearest(A, p[0], p[1]);
+            return q.d <= dmed + 18 ? Math.max(0, q.y - B.elev[i]) : 0;
+          });
+          const maxGrade = Math.max(0.08, roadSpec(A.c).maxGrade ?? 0.05);
+          const dA = limitDelta(A, smooth(rawA), maxGrade);
+          const dB = limitDelta(B, smooth(rawB), maxGrade);
+          if (!canGrade(A, dA, maxGrade) || !canGrade(B, dB, maxGrade)) continue;
+          let changed = false;
+          for (let i = 0; i < A.p.length; i++) {
+            if (dA[i] > 0.02) { A.elev[i] += dA[i]; changed = true; }
+          }
+          for (let i = 0; i < B.p.length; i++) {
+            if (dB[i] > 0.02) { B.elev[i] += dB[i]; changed = true; }
+          }
+          if (changed) {
+            touched.add(A);
+            touched.add(B);
+            pairs++;
+          }
+        }
+      }
+    }
+    if (!pairs || !touched.size) return;
+
+    // 桥端抬高量传给相邻地面引道；只在同一 OSM 节点且方向连续时传，
+    // 避免把横向交叉路也抬起来。桥端与地面端保持同一标高，`weldBridgeEnds`
+    // 之后才不会把刚抬高的桥面又焊回去。
+    const ends = new Map<string, { t: Tokens; atStart: boolean }[]>();
+    for (const t of this.tokens) {
+      if (t.b || t.u || t.ra || t.uturn || !t.elev || t.elev.length !== t.p.length || t.p.length < 2) continue;
+      for (const atStart of [true, false]) {
+        // 按坐标归并，和 `weldBridgeEnds` 一致：拆分/裁剪出来的 token 常常没有
+        // sNode/eNode，按 OSM 节点 id 会漏掉几何上完全重合的桥头引道。
+        const p = t.p[atStart ? 0 : t.p.length - 1];
+        const k = `${p[0].toFixed(2)}|${p[1].toFixed(2)}`;
+        const arr = ends.get(k);
+        const e = { t, atStart };
+        if (arr) arr.push(e);
+        else ends.set(k, [e]);
+      }
+    }
+    const raisedGround = new Set<Tokens>();
+    const lift = (t: Tokens, atStart: boolean, delta: number) => {
+      if (delta <= 0.02 || !t.elev || t.elev.length !== t.p.length) return;
+      const s = stations(t);
+      const total = s[s.length - 1] - s[0];
+      if (total < 1) return;
+      const taper = Math.min(120, total);
+      for (let i = 0; i < t.p.length; i++) {
+        const dist = Math.abs(s[i] - s[atStart ? 0 : s.length - 1]);
+        if (dist >= taper) continue;
+        const w = 1 - smoothstep(0, taper, dist);
+        if (w <= 0) continue;
+        t.elev[i] += delta * w;
+        raisedGround.add(t);
+      }
+    };
+    for (const br of touched) {
+      for (const atStart of [true, false]) {
+        const i = atStart ? 0 : br.p.length - 1;
+        // 本轮之前的桥面标高由 `touched` 里的旧值无法直接拿到；用地面端当前
+        // 桥面与相邻地面端的差来估计抬升量，宁可少传也不重复累加。
+        const bp = br.p[i];
+        const k = `${bp[0].toFixed(2)}|${bp[1].toFixed(2)}`;
+        const here = br.elev[i];
+        for (const e of ends.get(k) ?? []) {
+          if (e.t === br) continue;
+          const gi = e.atStart ? 0 : e.t.elev.length - 1;
+          const bridgeOut = atStart
+            ? [br.p[0][0] - br.p[1][0], br.p[0][1] - br.p[1][1]]
+            : [br.p[br.p.length - 1][0] - br.p[br.p.length - 2][0], br.p[br.p.length - 1][1] - br.p[br.p.length - 2][1]];
+          const groundOut = e.atStart
+            ? [e.t.p[0][0] - e.t.p[1][0], e.t.p[0][1] - e.t.p[1][1]]
+            : [e.t.p[e.t.p.length - 1][0] - e.t.p[e.t.p.length - 2][0], e.t.p[e.t.p.length - 1][1] - e.t.p[e.t.p.length - 2][1]];
+          const bl = Math.hypot(bridgeOut[0], bridgeOut[1]) || 1;
+          const gl = Math.hypot(groundOut[0], groundOut[1]) || 1;
+          const dot = (bridgeOut[0] * groundOut[0] + bridgeOut[1] * groundOut[1]) / (bl * gl);
+          if (Math.abs(dot) < 0.55) continue;
+          const delta = here - e.t.elev[gi];
+          if (delta > 0.02) lift(e.t, e.atStart, delta);
+        }
+      }
+    }
+    for (const t of raisedGround) {
+      let mx = 0;
+      for (let i = 0; i < t.p.length; i++) {
+        const g = this.geo.heightAt(t.p[i][0], t.p[i][1]) - ROAD_LIFT;
+        mx = Math.max(mx, t.elev[i] - g);
+      }
+      t.fill = mx;
+    }
+    console.info(`[roads] 平行桥面找平 ${pairs} 对 / 引道 ${raisedGround.size} 条`);
+  }
+
+  /**
+   * 深路堑收边：把地面道路的裸挖方压回阈值内（机动车道 10m / 步道 14m）。
+   *
+   * 真实世界山区道路遇到几十米高的山体，要么打隧道、要么展线，不会直着切下去。
+   * 但 `fitAlignment` 只能按等级限坡爬，OSM 折线又被 `smoothTokens` 抹圆，
+   * 盘山路/乡道在陡坡段会被留在山肚子里 20~44m；`Terrain.buildRoadTop` 随后
+   * 沿路基把 20m 栅格压到路面标高，就在坡地上切出几十米高的竖直崖壁
+   * （2026-12-04 实测：问鼎路 elev 190.9 / DEM 234.8，切深 43.8m，5m 瓦片上是
+   * 一排等距的齿状竖壁）。这里按等级把挖深收口，多出来的高差交给限坡摊到两端。
+   *
+   * 阈值之外整条不动：填方、正常路堑、桥隧一律不碰。`tag` 只用于区分两次调用。
+   */
+  private closeDeepCuts(ground: Map<Tokens, number[]> | null, tag: string) {
+    if (!ground) return;
+    let closed = 0;
+    let worst = 0;
+    for (const t of this.tokens) {
+      // 注意：`t.trench` 可能是全 0 的数组（lowerTunnelApproach 会给沿线的每条都
+      // 建一份痕迹数组），空数组在 JS 里也是 truthy —— 直接判 `t.trench` 会把整条
+      // 路跳过。只认真正挖过 0.5m 以上的。
+      if (t.trench && Math.max(...t.trench) > 0.5) continue;
+      if (t.b || t.u || t.tunnelKind || t.ra || t.uturn) continue;
+      // 不能直接 `t.elev.length !== t.p.length` 就 continue —— attachToRing /
+      // clipAtRoundabout 会给 p 插点而 elev 只补了首值，长度不一致的正是这种
+      // 被处理过的进口段。短的按末值补齐再算，不要让整条漏掉。
+      if (!t.elev || t.p.length < 4) continue;
+      while (t.elev.length < t.p.length) t.elev.push(t.elev[t.elev.length - 1] ?? 0);
+      t.elev.length = t.p.length;
+      // 人行/骑行小径允许更陡的切坡（现实里就是贴着山壁的栈道），但也不能几十米。
+      const trail = /^(path|footway|pedestrian|cycleway|steps|track)$/.test(t.c);
+      const capCut = trail ? 14 : 10;
+      const g = ground.get(t);
+      if (!g) continue;
+      // 逐点算 DEM 并存下来复用。最深的那几个点常在 240m 长直段上（地面陡升 24m），
+      // 任何等间隔抽样都会跳过它们。
+      const hAt: number[] = new Array(g.length);
+      let worstH = 0;
+      for (let i = 0; i < g.length; i++) {
+        const h = Math.max(g[i], this.geo.heightAt(t.p[i][0], t.p[i][1]));
+        hAt[i] = h;
+        const d = h - t.elev[i];
+        if (d > worstH) worstH = d;
+      }
+      if (worstH <= capCut) continue;
+      const s = stationsOf(t.p);
+      const e = t.elev.slice();
+      for (let i = 0; i < e.length; i++) e[i] = Math.max(e[i], hAt[i] - capCut);
+      // 抬完之后再限坡；限坡会把个别点重新压回地里，最后再兜一次底。
+      const after = hardLimitProfile(s, e, roadSpec(t.c).hardMax ?? 0.12);
+      for (let i = 0; i < after.length; i++) after[i] = Math.max(after[i], hAt[i] - capCut);
+      t.elev = after;
+      // 填方分类要跟着重算：Props 的护栏按 t.fill 生成，bake:props 也读它。
+      let mx = 0;
+      for (let i = 0; i < t.p.length; i++) {
+        const d = t.elev[i] - (this.geo.heightAt(t.p[i][0], t.p[i][1]) - ROAD_LIFT);
+        if (d > mx) mx = d;
+      }
+      t.fill = mx;
+      closed++;
+      if (worstH > worst) worst = worstH;
+    }
+    if (closed) console.info(`[roads] 深路堑收边(${tag}) ${closed} 条，最深 ${worst.toFixed(1)}m`);
+  }
+
+  /**
+   * 最终纵断面收口。
+   *
+   * `buildElevations()` 内部那次硬限坡（1723 行附近）跑在 mateCarriageways /
+   * settleUrbanProfile / weldBridgeEnds **之前**，而 buildCorridors（同名主辅路
+   * 横向均衡）和 relieveBridgeApproachGrades（桥头引道抬升）又在它之后改高程。
+   * 这些后加的逐点偏移没有任何限坡约束，就会在长 token 中段留下 2–6m / <10m 的
+   * 局部台阶（实测 975 处，763 处离最近路口 >150m），驾驶时是一次明显的“跳一下”。
+   *
+   * 这里在全部高程 pass 之后再投影一次：两端仍钉死（路口/桥头标高不能动），
+   * 只把中间点摊开；坡度改完重算 t.fill，避免填挖分类沿用旧值。
+   */
+  private finalizeProfiles(localOnly = false) {
+    let fixed = 0;
+    for (const t of this.tokens) {
+      if (!t.elev || t.p.length < 2) continue;
+      if (t.ra || t.uturn) continue;
+      // attachToRing / clipAtRoundabout / 进口口袋会给 p 插点而不补 elev，
+      // 长度不一致的 token 之前被整条跳过 —— 它们的台阶就一直留到了烘焙里。
+      // 短的按末值补齐、长的截断后再限坡。
+      if (t.elev.length !== t.p.length) {
+        while (t.elev.length < t.p.length) t.elev.push(t.elev[t.elev.length - 1] ?? 0);
+        t.elev.length = t.p.length;
+      }
+      const spec = roadSpec(t.c);
+      if (spec.clampInfeasible === false) continue;
+      const hm = t.u ? 0.08 : t.b ? 0.25 : spec.hardMax ?? spec.maxGrade;
+      const s = stationsOf(t.p);
+      if (localOnly) {
+        // 路口统一/拉平之后只做“局部台阶”扩散：把 ≤12m 内的 >1.2m 跳变，
+        // 在它前后各 70m 的窗口里拉成直线，窗口两端的标高保持不动。
+        // 不动整条 token，就不会把路口进口/穿越点的标高改走（P2a 不回升）。
+        let hit = 0;
+        for (let guard = 0; guard < 12; guard++) {
+          let worst = -1, worstK = -1;
+          for (let i = 0; i < t.p.length - 1; i++) {
+            const ds = s[i + 1] - s[i];
+            if (ds > 12) continue;
+            const dy = Math.abs(t.elev[i + 1] - t.elev[i]);
+            if (dy > 1.2 && dy > worst) { worst = dy; worstK = i; }
+          }
+          if (worstK < 0) break;
+          let a = worstK, b = worstK + 1;
+          // 不能只按 70m 站距扩窗：OSM 采样点常常一两百米一个，窗口会只剩两三格，
+          // 两端自己的 10m 高差就变成“无法摊开的固定端”。至少要保证两侧各 2 个点。
+          while (a > 0 && (s[worstK] - s[a - 1] < 120 || worstK - a < 2)) a--;
+          while (b < t.p.length - 1 && (s[b + 1] - s[worstK + 1] < 120 || b - worstK < 2)) b++;
+          const ya = t.elev[a], yb = t.elev[b];
+          const L = Math.max(1e-3, s[b] - s[a]);
+          for (let k = a + 1; k < b; k++) t.elev[k] = ya + ((yb - ya) * (s[k] - s[a])) / L;
+          hit++;
+        }
+        if (!hit) continue;
+        fixed++;
+      } else {
+        const before = t.elev;
+        const after = hardLimitProfile(s, before, hm);
+        let changed = false;
+        for (let i = 0; i < after.length; i++) {
+          if (Math.abs(after[i] - before[i]) > 0.03) { changed = true; break; }
+        }
+        if (!changed) continue;
+        t.elev = after;
+        fixed++;
+      }
+      let mx = 0;
+      for (let i = 0; i < t.p.length; i++) {
+        const g = this.geo.heightAt(t.p[i][0], t.p[i][1]) - ROAD_LIFT;
+        const d = t.elev[i] - g;
+        if (d > mx) mx = d;
+      }
+      t.fill = mx;
+    }
+    if (fixed) console.info(`[roads] 纵断面${localOnly ? '台阶收口' : '收口'} ${fixed} 条（重限坡并重算 fill）`);
+  }
+
 
   /** 节点高程索引：同一路口 24m 内、地面相差 <2.2m 的 OSM 节点并成一组，取中值。 */
   private buildNodeHeights() {
@@ -2166,6 +2917,69 @@ export class RoadNetwork {
     console.info(`[roads] 桥头接缝焊接 ${welded} 处（分摊不足 ${partial} / 跨层跳过 ${skipped}）`);
   }
 
+  /** 重算单条 token 的填方高度（`Props` 的桥墩/高架判定依赖它）。 */
+  private refreshFill(t: Tokens) {
+    if (!t.elev || t.elev.length !== t.p.length) return;
+    let mx = 0;
+    for (let i = 0; i < t.p.length; i++) {
+      const g = this.geo.heightAt(t.p[i][0], t.p[i][1]) - ROAD_LIFT;
+      const d = t.elev[i] - g;
+      if (d > mx) mx = d;
+    }
+    t.fill = mx;
+  }
+
+  /**
+   * 最后一个纵断面收口：山岭隧道洞门与对接臂的接缝焊接。
+   *
+   * 前面的 `alignParallelBridgeDecks()`、`relieveBridgeApproachGrades()`、
+   * `weldBridgeEnds()`、`finalizeProfiles()` 都可能再次改动桥头/引道高程，
+   * 即使 `fitTunnelRuns()` 里已经按臂端定过洞门，最后仍可能被拉开 0.5~5m。
+   * 这里只处理 `mountain`（明挖/下沉隧道的下坡是设计产物），两侧各让一半：
+   * 隧道端按 3% 限坡、最多用 60% 洞长；对接臂按 3%、最多用 80% 长度。
+   *
+   * 只在 fresh build 调用；热启动直接使用已 bake 的 token，不能每次启动重焊。
+   */
+  private weldTunnelPortals() {
+    let welds = 0;
+    let partial = 0;
+    const touched = new Set<Tokens>();
+    for (const t of this.tokens) {
+      if (t.tunnelKind !== 'mountain' || !t.u || !t.elev || t.elev.length !== t.p.length) continue;
+      if (!isVehicleTunnelClass(t.c)) continue;
+      for (const end of [0, 1] as const) {
+        const arm = this.portalArm(t, end === 0);
+        if (!arm) continue;
+        const i = end === 0 ? 0 : t.elev.length - 1;
+        let gap = arm.y - t.elev[i];
+        if (Math.abs(gap) < 0.05) continue;
+        let moved = false;
+        // 两轮足够：第一轮各让一半，第二轮吃掉 taper 截断后的残差。
+        for (let iter = 0; iter < 2 && Math.abs(gap) > 0.05; iter++) {
+          const dt = this.shiftTokenEnd(t, end, gap * 0.5, 0.03, 0.6);
+          const ty = t.elev[i];
+          const da = this.shiftTokenEnd(arm.t, arm.end, ty - arm.y, 0.03, 0.8, true);
+          if (Math.abs(dt) > 0.01 || Math.abs(da) > 0.01) moved = true;
+          arm.y += da;
+          gap = arm.y - t.elev[i];
+        }
+        if (moved) {
+          welds++;
+          touched.add(t);
+          touched.add(arm.t);
+        }
+        if (Math.abs(gap) > 0.1) partial++;
+      }
+    }
+    for (const t of touched) {
+      if (t.tunnelKind === 'mountain') {
+        t.coverTop = Math.max(...t.elev) + (t.clearance ?? 5.6);
+      }
+      this.refreshFill(t);
+    }
+    if (welds) console.info(`[tunnel] 洞口接缝焊接 ${welds} 处（残留 ${partial} 处 >0.1m）`);
+  }
+
   private propagateLift(chains: { keyA: string; keyB: string; length: number; maxGrade: number }[], lifts: Map<string, number>) {
     for (let it = 0; it < 30; it++) {
       let changed = false;
@@ -2199,6 +3013,160 @@ export class RoadNetwork {
     return [dx / l, dz / l];
   }
 
+  /** 折线上某个里程处的地面标高（线性插值 + groundAt）。 */
+  private groundAtStation(pts: number[][], s: number[], dist: number): number {
+    let lo = 0, hi = s.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (s[mid] <= dist) lo = mid;
+      else hi = mid;
+    }
+    const span = Math.max(1e-6, s[hi] - s[lo]);
+    const f = Math.min(1, Math.max(0, (dist - s[lo]) / span));
+    const x = pts[lo][0] + (pts[hi][0] - pts[lo][0]) * f;
+    const z = pts[lo][1] + (pts[hi][1] - pts[lo][1]) * f;
+    return this.geo.groundAt(x, z);
+  }
+
+  /**
+   * 洞口对接臂：共用同一坐标、方向连续的桥面 / 地面路端点。
+   * 桥在这一步之前已经拟合完，直接读它的 `elev`；找不到返回 null。
+   *
+   * 注意：这里只负责找“哪条 token、哪一端”，不再按高差做二次筛选。
+   * 真正的筛选必须在纵断面链里完成——桥面比洞口地形高十几米时，它仍然是
+   * 高速的对接臂；以前用 `|arm - 地形| <= 10m` 直接拒绝，才会留下洞门错台。
+   */
+  private portalArm(t: Tokens, atStart: boolean): { t: Tokens; end: 0 | 1; y: number } | null {
+    const p = atStart ? t.p[0] : t.p[t.p.length - 1];
+    const out = this.tunnelOutward(t, atStart ? 0 : 1);
+    let best: { t: Tokens; end: 0 | 1; y: number; score: number } | null = null;
+    for (const c of this.tokens) {
+      if (c === t || c.u || !c.elev || c.elev.length !== c.p.length) continue;
+      for (const end of [0, 1] as const) {
+        const q = end === 0 ? c.p[0] : c.p[c.p.length - 1];
+        if (Math.abs(q[0] - p[0]) > 12 || Math.abs(q[1] - p[1]) > 12) continue;
+        const gap = Math.hypot(q[0] - p[0], q[1] - p[1]);
+        if (gap > 12) continue;
+        const away = this.tunnelOutward(c, end);
+        const dot = -(away[0] * out[0] + away[1] * out[1]);
+        if (dot < 0.5) continue;
+        const score = dot - gap * 0.08;
+        if (!best || score > best.score) {
+          best = {
+            t: c,
+            end,
+            y: c.elev[end === 0 ? 0 : c.elev.length - 1],
+            score,
+          };
+        }
+      }
+    }
+    return best ? { t: best.t, end: best.end, y: best.y } : null;
+  }
+
+  /**
+   * 从 token 的一端向里做一段平滑抬高/压低，返回实际生效的位移。
+   *
+   * `smoothstep` 的导数是 1.5，因此 `reach = 1.7 * |delta| / maxGrade`
+   * 可以把这段过渡控制在限坡以内。端头吃满 delta，到 reach 处归零。
+   * 长度不够时按 `maxReachFrac` 截断，宁可少移一点，也不把整条桥/隧拉成陡墙。
+   */
+  private shiftTokenEnd(
+    t: Tokens,
+    end: 0 | 1,
+    delta: number,
+    maxGrade: number,
+    maxReachFrac = 0.8,
+    linear = false
+  ): number {
+    if (!t.elev || t.p.length < 2 || Math.abs(delta) < 0.01) return 0;
+    while (t.elev.length < t.p.length) t.elev.push(t.elev[t.elev.length - 1] ?? 0);
+    t.elev.length = t.p.length;
+    const s = stationsOf(t.p);
+    const n = t.p.length;
+    const L = s[n - 1] - s[0];
+    if (L < 2) return 0;
+    // 桥梁/引道可以用“等坡度线性过渡”：3% 就是 3%，不在 smoothstep 的
+    // 1.5 倍导数上再打一次折。隧道端仍用 smoothstep，避免洞内出现折角。
+    const cap = linear ? maxGrade * L * maxReachFrac : (maxGrade * L * maxReachFrac) / 1.5;
+    const d = clamp(delta, -cap, cap);
+    if (Math.abs(d) < 0.01) return 0;
+    const reach = linear
+      ? Math.min(L * maxReachFrac, Math.max(1, Math.abs(d) / maxGrade))
+      : Math.min(L * maxReachFrac, Math.max(1, (1.7 * Math.abs(d)) / maxGrade));
+    if (reach < 1) return 0;
+    const atStart = end === 0;
+    for (let k = 0; k < n; k++) {
+      const i = atStart ? k : n - 1 - k;
+      const dist = atStart ? s[i] - s[0] : s[n - 1] - s[i];
+      if (dist >= reach) break;
+      const k2 = linear ? 1 - dist / reach : 1 - smoothstep(0, reach, dist);
+      t.elev[i] += d * k2;
+    }
+    return d;
+  }
+
+  /**
+   * 山岭隧道两个洞口的初始标高与“桥/隧同链”修正。
+   *
+   * 规则：
+   * 1. 有对接臂就直接用臂端标高，不再把它和洞口地形比 10m；
+   * 2. 两洞口高差超过隧道 3% 限坡能消化的范围时，先压低较高一侧的桥面/
+   *    引道，再抬高较低一侧；单侧最多用到 80% 长度，避免把桥的另一端拽走；
+   * 3. 仍然分摊不下时返回 residual，由上层日志报出，不再偷偷把洞门按到地形上。
+   */
+  private mountainPortalHeights(
+    armA: { t: Tokens; end: 0 | 1; y: number } | null,
+    armB: { t: Tokens; end: 0 | 1; y: number } | null,
+    d: number,
+    keyA: number,
+    keyB: number,
+    terrainA: number,
+    terrainB: number
+  ): { yA: number; yB: number; shifted: number; residual: number } {
+    let yA = armA ? armA.y : clamp(keyA, terrainA - 1.5, terrainA + 1.0);
+    let yB = armB ? armB.y : clamp(keyB, terrainB - 1.5, terrainB + 1.0);
+    // 给竖曲线留 0.2% 余量：3% 是洞内设计上限，不是端点到端点的硬上限。
+    const allowed = 0.028 * Math.max(1, d);
+    let excess = Math.abs(yB - yA) - allowed;
+    let shifted = 0;
+    if (excess <= 0.05) return { yA, yB, shifted, residual: 0 };
+
+    if (armA && armB) {
+      const high = yB > yA ? armB : armA;
+      const low = yB > yA ? armA : armB;
+      const down = this.shiftTokenEnd(high.t, high.end, -excess, 0.03, 0.8, true);
+      if (Math.abs(down) > 0.01) {
+        high.y += down;
+        shifted++;
+        excess -= Math.abs(down);
+      }
+      if (excess > 0.05) {
+        const up = this.shiftTokenEnd(low.t, low.end, excess, 0.03, 0.8, true);
+        if (Math.abs(up) > 0.01) {
+          low.y += up;
+          shifted++;
+          excess -= Math.abs(up);
+        }
+      }
+      yA = armA.y;
+      yB = armB.y;
+    } else if (armA || armB) {
+      const arm = (armA ?? armB)!;
+      const other = armA ? yB : yA;
+      const dir = other > arm.y ? 1 : -1;
+      const move = this.shiftTokenEnd(arm.t, arm.end, dir * excess, 0.03, 0.8, true);
+      if (Math.abs(move) > 0.01) {
+        arm.y += move;
+        shifted++;
+        excess -= Math.abs(move);
+      }
+      yA = armA ? armA.y : yA;
+      yB = armB ? armB.y : yB;
+    }
+    return { yA, yB, shifted, residual: Math.max(0, excess) };
+  }
+
   /**
    * 把 OSM 里被拆开的 tunnel=yes way 串成完整隧道再拟合。
    *
@@ -2214,7 +3182,7 @@ export class RoadNetwork {
    * - 短于 55m 且没有地形起伏的“隧道”（涵洞、地下通道）不再生成隧道结构。
    */
   private fitTunnelRuns(ground: Map<Tokens, number[]>) {
-    const stats = { coverWarn: 0, skipped: 0, cut: 0, mountain: 0 };
+    const stats = { coverWarn: 0, skipped: 0, cut: 0, mountain: 0, armShift: 0, residual: 0 };
     const ts = this.tokens.filter((t) => t.u && t.p.length >= 2);
     const adj = new Map<string, { t: Tokens; end: 0 | 1 }[]>();
     for (const t of ts) {
@@ -2305,21 +3273,42 @@ export class RoadNetwork {
     }
 
     for (const run of runs) {
-      const n = run.g.length;
-      const d = run.s[n - 1];
       const spec = tunnelSpecFor(run.parts.map((p) => ({ id: p.t.id, n: p.t.n })));
       const CLR = spec?.clearance ?? 5.6;
       const first = run.seq[0];
       const last = run.seq[run.seq.length - 1];
       const keyA = this.endKey(first.t, first.rev ? false : true);
       const keyB = this.endKey(last.t, last.rev ? true : false);
-      const gg = run.g.slice();
-      gg[0] = this.keyHeight(keyA, gg[0]);
-      gg[n - 1] = this.keyHeight(keyB, gg[n - 1]);
+      const nRaw = run.g.length;
+      const d = run.s[nRaw - 1];
+      // ---- 地面按 25m 重采样，和几何点密度解耦 ----
+      // OSM 的 tunnel=yes way 常被切得只剩两三个点跨几公里（广佛肇高速有一条
+      // 5 点 / 4235m 的弦，其中一段 3890m 无节点）。旧写法直接拿几何点的地面
+      // 分类，`inlandMax` 在 0.14d~0.86d 区间一个样本都取不到，`relief` 退化成 0，
+      // 4.2km 的山岭隧道被判成「明挖」，洞身压到全线最低地面以下 60m —— 洞口
+      // 于是成了 50m 深的天坑，桥面（125m）和洞口（51m）之间留一道 73m 立墙。
+      // 分类和拟合都改用这份等距剖面，几何点多稀疏都不影响隧道形态。
+      const sr: number[] = [];
+      const gg: number[] = [];
+      const m = Math.max(2, Math.ceil(d / 25) + 1);
+      for (let k = 0; k < m; k++) {
+        const sk = (d * k) / (m - 1);
+        sr.push(sk);
+        gg.push(this.groundAtStation(run.pts, run.s, sk));
+      }
+      const gtA = gg[0], gtB = gg[m - 1]; // 洞口原始地形（keyHeight 之前）
+      const keyYA = this.keyHeight(keyA, run.g[0]);
+      const keyYB = this.keyHeight(keyB, run.g[nRaw - 1]);
+      gg[0] = keyYA;
+      gg[m - 1] = keyYB;
+      const n = m;
+      // 洞口对接臂：桥面 / 引道端点。隧道纵断面必须从它起步，不能各自拟合。
+      const armA = this.portalArm(first.t, first.rev ? false : true);
+      const armB = this.portalArm(last.t, last.rev ? true : false);
       const h0 = gg[0], h1 = gg[n - 1];
       let inlandMax = -Infinity;
       for (let i = 0; i < n; i++) {
-        const sm = run.s[i];
+        const sm = sr[i];
         if (sm > d * 0.14 && sm < d * 0.86) inlandMax = Math.max(inlandMax, gg[i]);
       }
       if (!Number.isFinite(inlandMax)) inlandMax = Math.max(h0, h1);
@@ -2330,18 +3319,82 @@ export class RoadNetwork {
       let pb = d;
 
       if (kind === 'mountain') {
-        const fit = fitTunnel(run.s, gg, roadSpec(first.t.c), { clearance: CLR, kind: 'mountain', cover: 6 });
-        y = fit.y;
-        // 洞口就在 OSM 隧道段的两端：这里就是山脚。不要再往山体里退
-        // （曾经按“洞顶以上 1.2m 覆土”找洞口，九源隧道要退 164m、埋深 87m，
-        // 结果在悬崖上切出一条 20m 宽、160m 长的天沟）。
-        // 第一段箱体高出路面 5.6m 是洞门墙，不是浮在平地上的盒子；山体随后自然抬升。
-        pa = 0;
-        pb = d;
-        // 覆土确实不足的浅丘，继续当山岭修只会把箱体顶出坡面，改明挖。
+        // 洞口标高不再和洞口地形做 10m 比较：桥面/引道就是这条路的对接臂。
+        // 二广高速桥面比洞口地形高 15~21m，旧规则把真实桥面拒绝掉，洞门被按到
+        // 地形上，才留下“洞口突然下坡”的错台。这里把桥 + 隧当成一条纵断面链：
+        // 先取臂端标高；两洞高差超过 3% 可消化范围时，把超出部分反向分摊到
+        // 较高一侧的桥/引道，再分摊到较低一侧。
+        const saveArmA = armA ? armA.t.elev.slice() : null;
+        const saveArmB = armB ? armB.t.elev.slice() : null;
+        let portal = this.mountainPortalHeights(armA, armB, d, keyYA, keyYB, gtA, gtB);
+        gg[0] = portal.yA;
+        gg[n - 1] = portal.yB;
+        stats.armShift += portal.shifted;
+        stats.residual += portal.residual;
+        if (portal.residual > 0.5) {
+          console.warn(
+            `[tunnel] ${first.t.n || first.t.id} 洞口高差 ${portal.residual.toFixed(1)}m 分摊不下：` +
+              `桥/引道长度不足，洞内纵坡已接近 3%`
+          );
+        }
+        let fit = fitTunnel(sr, gg, roadSpec(first.t.c), { clearance: CLR, kind: 'mountain', cover: 6 });
+
+        // 如果“洞门抬到桥面”会让洞身悬在地面以上（二广高速 37/1202 这种
+        // 桥面比洞口地形高 15~21m 的短隧道），不要直接把它降级成明挖 ——
+        // 那样桥还停在 56m、隧道已经压到 38m，反而制造更大的错台。
+        // 先把对接臂往洞口地形拉（桥/引道 6%，留 2% 余量），再重新分摊一次；
+        // 只有拉完仍无覆土，才退回明挖。
         if (fit.minCover < 0.6 && d < 320) {
-          kind = 'cut';
-          y = null;
+          const terrA = clamp(keyYA, gtA - 1.5, gtA + 1.0);
+          const terrB = clamp(keyYB, gtB - 1.5, gtB + 1.0);
+          let moved = 0;
+          if (armA) {
+            const da = this.shiftTokenEnd(armA.t, armA.end, terrA - armA.y, 0.06, 0.9, true);
+            if (Math.abs(da) > 0.01) {
+              armA.y += da;
+              moved++;
+            }
+          }
+          if (armB) {
+            const db = this.shiftTokenEnd(armB.t, armB.end, terrB - armB.y, 0.06, 0.9, true);
+            if (Math.abs(db) > 0.01) {
+              armB.y += db;
+              moved++;
+            }
+          }
+          if (moved) {
+            portal = this.mountainPortalHeights(armA, armB, d, keyYA, keyYB, gtA, gtB);
+            gg[0] = portal.yA;
+            gg[n - 1] = portal.yB;
+            stats.armShift += portal.shifted;
+            stats.residual += portal.residual;
+            const fit2 = fitTunnel(sr, gg, roadSpec(first.t.c), {
+              clearance: CLR,
+              kind: 'mountain',
+              cover: 6,
+            });
+            if (fit2.minCover >= 0.6) fit = fit2;
+            else moved = 0;
+          }
+          if (!moved) {
+            kind = 'cut';
+            y = null;
+            // 这条 run 最终不是山岭隧道，刚才为对接桥面做的臂端调整要撤回，
+            // 否则明挖/下沉引道会被一条“已经按山岭隧道抬过的桥”接走。
+            if (armA && saveArmA) armA.t.elev = saveArmA;
+            if (armB && saveArmB) armB.t.elev = saveArmB;
+            gg[0] = keyYA;
+            gg[n - 1] = keyYB;
+          }
+        }
+        if (kind === 'mountain') {
+          y = fit.y;
+          // 洞口就在 OSM 隧道段的两端：这里就是山脚。不要再往山体里退
+          // （曾经按“洞顶以上 1.2m 覆土”找洞口，九源隧道要退 164m、埋深 87m，
+          // 结果在悬崖上切出一条 20m 宽、160m 长的天沟）。
+          // 第一段箱体高出路面 5.6m 是洞门墙，不是浮在平地上的盒子；山体随后自然抬升。
+          pa = 0;
+          pb = d;
         }
       }
 
@@ -2363,6 +3416,28 @@ export class RoadNetwork {
         } else if (base + CLR > portalMin - 0.7) {
           base = portalMin - CLR - 0.7;
         }
+        // 埋深护栏：明挖隧道不可能从地下十几米处开口。洞顶低于两端最低地面
+        // 12m 以上，说明它根本不是明挖 —— 是「几个点跨几公里」的山岭隧道被
+        // 误判（广佛肇 4.2km / 洞口埋深 49m）。这种情况宁可不按隧道修、
+        // 跟着地面走，也不能在山上挖一个 50m 深的天坑。
+        if (kind) {
+          // 反过来的护栏：明挖隧道必须整段都埋在土里。二广高速那几段
+          // 283m/434m 的「隧道」洞顶其实一直露在地面以上，画出来就是两口
+          // 搁在谷底的水泥箱子。全段埋在土里的断面不足 60% 就直接不按隧道修。
+          let buried = 0;
+          for (let i = 0; i < n; i++) if (gg[i] - (base + CLR) >= 0.6) buried++;
+          if (buried / n < 0.6) {
+            kind = null;
+            y = null;
+          }
+        }
+        if (kind) {
+          const deep = Math.min(gg[0], gg[n - 1]) - (base + CLR);
+          if (d > 900 || deep > 12) {
+            kind = null;
+            y = null;
+          }
+        }
         if (kind) {
           y = new Array<number>(n).fill(base);
           pa = 0;
@@ -2380,6 +3455,12 @@ export class RoadNetwork {
           t.portalB = t.d;
           t.clearance = undefined;
           t.coverTop = undefined;
+          // 非车行等级的短洞（涵洞/台阶通道/车库入口）不够长做隧道，就直接当
+          // 地面步道：u=0 让地形跟着它压路基，否则 u=1 的窄条会悬在坡面上。
+          if (!isVehicleTunnelClass(t.c)) {
+            t.u = 0;
+            t.layer = 0;
+          }
         }
         continue;
       }
@@ -2387,16 +3468,32 @@ export class RoadNetwork {
       if (kind === 'mountain') stats.mountain++;
       else stats.cut++;
 
+      // 把等距剖面上的标高按里程插值回每个 token 的点。
+      // 不能再按 part.off/count 切片：剖面已经重采样，点数和几何点无关。
+      const ys = y;
+      const yAt = (sg: number) => {
+        let lo = 0, hi = n - 1;
+        while (lo + 1 < hi) {
+          const mid = (lo + hi) >> 1;
+          if (sr[mid] <= sg) lo = mid;
+          else hi = mid;
+        }
+        const span = Math.max(1e-6, sr[hi] - sr[lo]);
+        const f = Math.min(1, Math.max(0, (sg - sr[lo]) / span));
+        return ys[lo] + (ys[hi] - ys[lo]) * f;
+      };
       for (const part of run.parts) {
         const t = part.t;
-        const seg = y.slice(part.off, part.off + part.count);
-        const elev = part.rev ? seg.slice().reverse() : seg.slice();
-        while (elev.length < t.p.length) {
-          if (part.rev) elev.unshift(elev[0]);
-          else elev.push(elev[elev.length - 1]);
+        const local = stationsOf(t.p);
+        const elevScale = part.len > 0.5 ? part.len / Math.max(1e-6, t.d) : 1;
+        const elev = new Array<number>(t.p.length);
+        for (let i = 0; i < t.p.length; i++) {
+          const sl = local[i] * elevScale;
+          const sg = part.s0 + (part.rev ? part.len - sl : sl);
+          elev[i] = yAt(Math.min(d, Math.max(0, sg)));
         }
         t.elev = elev;
-        t.clearance = CLR;
+        t.clearance = tunnelClearance(t.c);
         t.tunnelKind = kind;
         t.coverTop = Math.max(...elev) + CLR;
         const scale = part.len > 0.5 ? t.d / part.len : 1;
@@ -2418,7 +3515,7 @@ export class RoadNetwork {
         }
       }
 
-      if (kind === 'cut') {
+      if (kind === 'cut' && isVehicleTunnelClass(first.t.c)) {
         const depth = d < 120 ? 6.8 : first.t.c === 'motorway' || first.t.c === 'trunk' ? 7.8 : 7.2;
         // 官方总长优先：总长 = 闭口段 + 两端敞开引道。OSM 只标闭口段，
         // 缺的引道按 (官方总长 - OSM 闭口段) / 2 反推；没有官方资料才退回坡率估算。
@@ -2438,14 +3535,154 @@ export class RoadNetwork {
           );
         }
       }
+      // 非车行等级（地下人行通道 / 车库坡道 / 地下公交站）只保留“埋在地下”的洞身，
+      // 不拉敞开引道：它们没有连续的车行纵断面，硬拉一段 200m 的同类道路下坡，
+      // 就会把广场/建筑地面整片压低。
+      // 但隧道本身仍要“挖”：只在隧道 token 自己的两端做局部坡道，
+      // 让洞口从地面下到洞身，不动相邻地面道路，也不在建筑庭院里开天窗。
+      if (kind === 'cut' && !isVehicleTunnelClass(first.t.c)) {
+        const internalAt = (t: Tokens, atStart: boolean) =>
+          (adj.get(this.endKey(t, atStart)) || []).some(
+            (o) => o.t !== t && !isVehicleTunnelClass(o.t.c)
+          );
+        for (let idx = 0; idx < run.parts.length; idx++) {
+          const part = run.parts[idx];
+          const isFirst = idx === 0;
+          const isLast = idx === run.parts.length - 1;
+          const single = isFirst && isLast;
+          // 只有整条 run 的外端才是洞口；和另一段隧道共用的 OSM 节点是内部接缝，
+          // 不能在那里做坡道/开洞，否则一段连续的地下通道会在中间冒出一个出入口。
+          const a = (single || (isFirst && !part.rev)) && !internalAt(part.t, true);
+          const b = (single || (isLast && !part.rev)) && !internalAt(part.t, false);
+          this.shapeTunnelPortalRamp(part.t, a, b);
+        }
+      }
       if (kind === 'mountain') {
         for (let i = 0; i < n; i++) if (gg[i] - y[i] < 2.5) stats.coverWarn++;
       }
     }
     if (stats.skipped || runs.length) {
-      console.info(`[roads] 隧道 ${runs.length} 组：山岭 ${stats.mountain} / 明挖 ${stats.cut} / 短洞跳过 ${stats.skipped}`);
+      console.info(
+        `[roads] 隧道 ${runs.length} 组：山岭 ${stats.mountain} / 明挖 ${stats.cut} / 短洞跳过 ${stats.skipped}` +
+          ` / 洞口接臂 ${stats.armShift} / 残留 ${stats.residual.toFixed(1)}m`
+      );
     }
     return stats;
+  }
+
+  /**
+   * 把 `steps` 入口接到相邻的非车行隧道：台阶本身降为地面坡道（u=0），
+   * 标高从外端地面降到隧道洞身；隧道那一端打开成洞口。
+   *
+   * 18590/18599 这类广场下的行人通道在 OSM 里由“长 footway 隧道 + 短 steps
+   * 出入口”组成。steps 被短洞规则降成地面后，footway 两端都成了内部接缝，
+   * 整条通道就被埋死、没有入口。这里把三者的标高接起来，台阶就是挖开的
+   * 行人坡道，footway 在台阶脚下开洞，但不会在广场中间挖竖井。
+   */
+  private wireStepPortals(): void {
+    const tunnels = this.tokens.filter(
+      (t) => t.u && t.tunnelKind && !isVehicleTunnelClass(t.c) && t.p.length >= 2
+    );
+    if (!tunnels.length) return;
+    for (const s of this.tokens) {
+      if (s.c !== 'steps' || s.u || s.p.length < 2) continue;
+      let best: { q: Tokens; qEnd: 0 | 1; sEnd: 0 | 1; d: number } | null = null;
+      for (const q of tunnels) {
+        for (const qEnd of [0, 1] as const) {
+          const qp = qEnd ? q.p[q.p.length - 1] : q.p[0];
+          for (const sEnd of [0, 1] as const) {
+            const sp = sEnd ? s.p[s.p.length - 1] : s.p[0];
+            const d = Math.hypot(qp[0] - sp[0], qp[1] - sp[1]);
+            if (d < 1.5 && (!best || d < best.d)) best = { q, qEnd, sEnd, d };
+          }
+        }
+      }
+      if (!best) continue;
+      const { q, qEnd, sEnd } = best;
+      const qy = q.elev[qEnd ? q.elev.length - 1 : 0];
+      const other = sEnd ? s.p[0] : s.p[s.p.length - 1];
+      const gy = this.geo.groundAt(other[0], other[1]);
+      const n = s.p.length;
+      const cum: number[] = new Array(n);
+      cum[0] = 0;
+      for (let i = 1; i < n; i++) {
+        cum[i] = cum[i - 1] + Math.hypot(s.p[i][0] - s.p[i - 1][0], s.p[i][1] - s.p[i - 1][1]);
+      }
+      const total = cum[n - 1] || 1;
+      for (let i = 0; i < n; i++) {
+        const f = sEnd ? (total - cum[i]) / total : cum[i] / total;
+        s.elev[i] = gy + (qy - gy) * smoothstep(0, 1, clamp(f, 0, 1));
+      }
+      s.u = 0;
+      s.layer = 0;
+      s.tunnelKind = undefined;
+      s.clearance = undefined;
+      s.portalInternal = undefined;
+
+      // 台阶接的那一端是洞口，台阶外端是地面入口。
+      if (qEnd === 0) {
+        q.portalA = 0;
+        q.portalInternal = [false, q.portalInternal?.[1] ?? false];
+      } else {
+        q.portalB = q.d;
+        q.portalInternal = [q.portalInternal?.[0] ?? false, false];
+      }
+    }
+  }
+
+  /**
+   * 让洞口从地面平滑下到洞身。**不碰相邻地面道路** —— 这是当初广场被
+   * 整片压低的根因（`lowerTunnelApproach` 会沿同类 service/footway 一路下压）。
+   *
+   * `portalA/B` 同步收到坡道末端，这样地形只挖坡道和洞身，不在建筑庭院里
+   * 开一圈天窗；`coverTop` 只按洞身内部重算，避免坡道抬到地面后被
+   * `cutIsBuried` 误判成“路基”。
+   */
+  private shapeTunnelPortalRamp(t: Tokens, shapeA = true, shapeB = true): void {
+    if (t.tunnelKind !== 'cut' || t.p.length < 3 || t.d < 12 || t.elev.length !== t.p.length) return;
+    if (!shapeA && !shapeB) return;
+    const n = t.p.length;
+    const first = t.p[0];
+    const last = t.p[n - 1];
+    const gA = this.geo.groundAt(first[0], first[1]);
+    const gB = this.geo.groundAt(last[0], last[1]);
+    const bA = t.elev[0];
+    const bB = t.elev[n - 1];
+    const runA = shapeA ? Math.min(t.d * 0.35, tunnelPortalRamp(t.c, gA - bA)) : 0;
+    const runB = shapeB ? Math.min(t.d * 0.35, tunnelPortalRamp(t.c, gB - bB)) : 0;
+    if (runA < 2 && runB < 2) {
+      t.portalInternal = [!shapeA, !shapeB];
+      return;
+    }
+
+    const s: number[] = new Array(n);
+    s[0] = 0;
+    for (let i = 1; i < n; i++) {
+      s[i] = s[i - 1] + Math.hypot(t.p[i][0] - t.p[i - 1][0], t.p[i][1] - t.p[i - 1][1]);
+    }
+    const total = s[n - 1] || t.d;
+    for (let i = 0; i < n; i++) {
+      if (runA >= 2 && s[i] < runA) {
+        const f = clamp(s[i] / runA, 0, 1);
+        t.elev[i] = gA + (bA - gA) * smoothstep(0, 1, f);
+      }
+      if (runB >= 2 && total - s[i] < runB) {
+        const f = clamp((total - s[i]) / runB, 0, 1);
+        t.elev[i] = gB + (bB - gB) * smoothstep(0, 1, f);
+      }
+    }
+    t.portalA = runA >= 2 ? runA : 0;
+    t.portalB = runB >= 2 ? total - runB : total;
+    t.portalInternal = [runA < 2, runB < 2];
+
+    // 覆土只按真正埋在地下的洞身内部计算；洞口坡道本来就在地面，
+    // 把它算进 coverTop 会让 Terrain.cutIsBuried() 判成“不是隧道”。
+    let roof = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (s[i] >= t.portalA - 0.01 && s[i] <= t.portalB + 0.01) roof = Math.max(roof, t.elev[i]);
+    }
+    if (!Number.isFinite(roof)) roof = Math.max(bA, bB);
+    t.coverTop = roof + (t.clearance || tunnelClearance(t.c));
   }
 
   /**
@@ -2738,7 +3975,26 @@ export class RoadNetwork {
       // 环道出口/入口的方向在 OSM 单向 link 里并不可靠，只保留“有路接进来”的方位，
       // 用于断开外缘白线、人行道；不再维护 entry 标志。
       rb.mouths = mouths;
+      // 拓扑实体可用时，用精确 entries 覆盖"按端点距离猜"的 mouths。
+      // entries 来自拓扑层（环上节点 + 出腿，双幅/多腿已合并），比 ro±24m 的几何筛准。
+      const trb = matchTopoRoundabout(rb.x, rb.z, rb.r, rb.id);
+      if (trb && trb.entries.length >= 2) {
+        rb.mouths = mouthsFromEntries(trb, rb.w);
+        rb.topoId = trb.id;
+        rb.entries = trb.entries.map((e) => ({
+          angle: e.angle,
+          outBearing: e.outBearing,
+          w: e.w,
+          legs: e.legs.map((l) => ({ ...l })),
+        }));
+      }
     }
+    const hit = this.roundabouts.filter((r) => r.topoId !== undefined);
+    const miss = this.roundabouts.filter((r) => r.topoId === undefined);
+    console.info(
+      `[roads] 环岛 ${this.roundabouts.length} 个，拓扑覆盖 ${hit.length}（id ${hit.map((r) => r.id).join(',')}）` +
+        ` / 未覆盖 ${miss.length}（${miss.map((r) => `${r.id}:R${r.r.toFixed(1)}@${r.x.toFixed(0)},${r.z.toFixed(0)}`).join(' ')}）`
+    );
   }
 
   private ringMouthAt(rb: Roundabout, a: number, extra = 0) {
@@ -3083,6 +4339,62 @@ export class RoadNetwork {
         pushArm(hit.x, hit.z, hit.x - hit.tx * reach, hit.z - hit.tz * reach, t.w);
         pushArm(hit.x, hit.z, hit.x + hit.tx * reach, hit.z + hit.tz * reach, t.w);
       }
+      // ── 拓扑层双幅合并 ──
+      // 一条分离式道路的两个半幅在同一个 OSM 节点上各挂一个 token 端点，
+      // outside 里就变成两条方向几乎相同、间距 8~20m 的假腿。几何去重
+      // （方向差<0.2 && 距离<6 && 宽度差<1.5）只吃得掉 6m 以内的，
+      // 分离式主干路中距普遍 10~20m，全部漏网 —— 4 岔算成 5/6 岔，
+      // 半径、斑马线、转角、整板全跟着错。
+      // 拓扑层已按「平行 + 横向 3~16m + 同层 + 宽度差」判过并给出 pairs（每组 2~3 条腿），
+      // 这里按组精确合并：保留最宽的一条，bearing 取组内向量和。
+      const tn = topoNodeAt(j.x, j.z);
+      if (tn && tn.pairs.length && outside.length >= 3) {
+        const kill = new Set<number>();
+        const pickArm = (target: number) => {
+          let best = -1;
+          let bd = 0.3;
+          for (let i = 0; i < outside.length; i++) {
+            if (kill.has(i)) continue;
+            const da = Math.abs(
+              Math.atan2(Math.sin(outside[i].bearing - target), Math.cos(outside[i].bearing - target))
+            );
+            if (da < bd) {
+              bd = da;
+              best = i;
+            }
+          }
+          return best;
+        };
+        for (const grp of tn.pairs) {
+          if (grp.length < 2) continue;
+          const idx: number[] = [];
+          for (const li of grp) {
+            const leg = tn.legs[li];
+            if (!leg) continue;
+            const i = pickArm(leg.bearing);
+            if (i >= 0 && !idx.includes(i)) idx.push(i);
+          }
+          if (idx.length < 2) continue;
+          // 只合并机动车道 token，且宽度差 < 10m（防止吞掉真支路）
+          const arms = idx.filter((i) => outside[i].t && !outside[i].t!.b && !outside[i].t!.u);
+          if (arms.length < 2) continue;
+          const ws = arms.map((i) => outside[i].width);
+          if (Math.max(...ws) - Math.min(...ws) > 10) continue;
+          let sx = 0;
+          let sz = 0;
+          let keep = arms[0];
+          for (const i of arms) {
+            sx += Math.sin(outside[i].bearing);
+            sz += Math.cos(outside[i].bearing);
+            if (outside[i].width > outside[keep].width) keep = i;
+          }
+          outside[keep].bearing = Math.atan2(sx, sz);
+          outside[keep].width = Math.max(...ws);
+          for (const i of arms) if (i !== keep) kill.add(i);
+        }
+        for (const i of [...kill].sort((a, b) => b - a)) outside.splice(i, 1);
+        if (kill.size) this.topoPairsMerged += kill.size;
+      }
       // ── 拆掉 OSM 内部短连接，避免把“两个 T 形错位口”误当成一个 6 岔 ──
       // 现实中的多岔（≥5）几乎都会改造成 ≤4 岔，或拆成两个 T 形错位口；
       // 直接按一个巨型路口铺装，会出现中间停车线、斑马线悬空、冲突点爆炸。
@@ -3266,11 +4578,15 @@ export class RoadNetwork {
         // 一判 grade，整块路口几何（铺面 / 圆角 / 斑马线 / 转角人行道）全部不画 ——
         // 实测正隆一街这个纯地面十字就这么整片消失了。所以必须**同时存在桥或隧 token**
         // 才允许判分离式；纯地面路口无论高差多大都按平交处理。
+        // 旧写法还有 `|| spread > 5.0` 的兜底：一条陡坡 service 以 16m 高差接进路口
+        // 也会被判成 grade，而 flattenJunctionHeights() 明确跳过 grade，结果就是
+        // 45.75 vs 29.07 的 16.7m 断崖。纯地面高差必须进入焊接/重分类，不能靠
+        // “判成 grade 就不管”掩盖。
         const hasGradeLayer = [...jTokens].some((id) => {
           const tk = this.tokenByIndex[Number(id)];
-          return !!tk && (!!tk.b || !!tk.u);
+          return !!tk && (!!tk.b || !!tk.u || (tk.layer || 0) !== 0);
         });
-        if ((spread > 2.0 && hasGradeLayer) || spread > 5.0) kind = 'grade';
+        if (spread > 2.0 && hasGradeLayer) kind = 'grade';
         else if (outside.length >= 5) kind = 'multi';
         else if (outside.length === 3) kind = minAngle < Math.PI / 3.2 ? 'skew' : 't';
         else if (outside.length >= 2 && minAngle < Math.PI / 3.2) kind = 'skew';
@@ -3762,8 +5078,8 @@ export class RoadNetwork {
         maxZ = Math.max(maxZ, j.z);
       }
       if (maxX - minX > 100 || maxZ - minZ > 100) continue;
-      const internal = edges.filter((e) => find(e.a) === root).map((e) => e.t);
       const ms = list.map((i) => entries[i][1]);
+      const internal = edges.filter((e) => find(e.a) === root).map((e) => e.t);
       this.createSyntheticGroup(ms, cid, internal);
       made++;
       cid++;
@@ -4359,6 +5675,47 @@ export class RoadNetwork {
   }
 
   /**
+   * 最后一道纵断面收口：局部“针尖”。
+   *
+   * 密采样 token（2~4m 一点）里，任何一道后置 pass 单点改高程都会留一根针
+   * （实测 33662：242 点，前后 2.4m 站距坡度正常，中间 7.2m 内跳 2.2m，
+   * 折合 30%，开过去是明显的“弹一下”）。`finalizeProfiles` 的局部窗口
+   * 要求窗口两端站距 ≥2 点、跨度 120m，密采样长 token 上会判成“可接受”，
+   * 所以这里用一条更窄、只看单点的收口兜底。
+   *
+   * 只处理车行道、只修 |dy|>1.8 且站距 ≤9m 的点，窗口 ±5 点、两端标高钉死，
+   * 不整条重限坡，路口进口标高不会被改走。
+   */
+  private limitLocalSpikes() {
+    let fixed = 0;
+    for (const t of this.tokens) {
+      if (!t.elev || t.p.length < 6) continue;
+      if (t.ra || t.uturn || t.b || t.u) continue;
+      if (/footway|pedestrian|path|cycleway|steps/.test(t.c)) continue;
+      const s = stationsOf(t.p);
+      let hit = 0;
+      for (let guard = 0; guard < 4; guard++) {
+        let bad = -1;
+        for (let i = 0; i < t.p.length - 1; i++) {
+          const ds = s[i + 1] - s[i];
+          if (ds > 9) continue;
+          if (Math.abs(t.elev[i + 1] - t.elev[i]) > 1.8) { bad = i; break; }
+        }
+        if (bad < 0) break;
+        const a = Math.max(0, bad - 5);
+        const b = Math.min(t.p.length - 1, bad + 6);
+        if (b - a < 4) break;
+        const ya = t.elev[a], yb = t.elev[b];
+        const L = Math.max(1e-3, s[b] - s[a]);
+        for (let k = a + 1; k < b; k++) t.elev[k] = ya + ((yb - ya) * (s[k] - s[a])) / L;
+        hit++;
+      }
+      if (hit) fixed++;
+    }
+    if (fixed) console.info(`[roads] 局部针尖摊平 ${fixed} 条`);
+  }
+
+  /**
    * 路口整板：把各进口在路口内的铺装合成**一块**多边形，一次铺平。
    *
    * 以前每条进口的 ribbon 各自铺到自己的 OSM 节点：三四条不同宽度、不同角度的沥青带
@@ -4378,6 +5735,9 @@ export class RoadNetwork {
     let skipped = 0;
     let clusterMade = 0;
     let fallback = 0;
+    let unionMade = 0;
+    let unionTried = 0;
+    let unionNull = 0;
     type PadInfo = {
       id?: number;
       x: number;
@@ -4396,6 +5756,26 @@ export class RoadNetwork {
       let clipped = !info.synthetic && info.outside.length >= 3 &&
         (info.kind === 'cross' || info.kind === 't' || info.kind === 'skew');
       let fallbackPad = false;
+      // ── 拓扑并集面优先 ──
+      // plateOutline 是各进口嘴角点的凸包：三岔/五岔/斜交/双幅一律取最外包围，
+      // 凹角、双幅中间的绿化带、相邻腿之间的空地全被圈进铺装 —— 这就是那块
+      // 又大又斜的灰补丁。拓扑的 legs 给出了每条腿的精确方向和宽度，
+      // 它们的并集边界与 ribbon 的外边同源（都是 w/2），铺上去正好齐缝。
+      let unionFace = false;
+      const tn = topoNodeAt(info.x, info.z);
+      if (TOPO_FACE && !info.synthetic && tn && tn.legs.length >= 2) {
+        unionTried++;
+        const f = junctionFace(tn);
+        if (!f) unionNull++;
+        if (f && f.area >= 30) {
+          const jy = info.y ?? this.geo.heightAt(info.x, info.z) + 0.52;
+          p = { p: f.p, y: jy + 0.06, w: f.w };
+          // 并集边界可靠，可以放心把 ribbon 裁到它上面
+          clipped = true;
+          unionFace = true;
+          unionMade++;
+        }
+      }
       // 自交/面积超限的板不硬铺，但也不能让进口 ribbon 在路口处留一个三角洞：
       // 用 buildJunctionInfo 已经算好的“进口嘴边点 + 中心”凸包兜底。
       if (!p && info.corners && info.corners.length >= 3) {
@@ -4413,7 +5793,8 @@ export class RoadNetwork {
       // 整板略向外扩 2m：ribbon 端头裁到板边后，2m 采样/转角圆弧的毫米级差
       // 不会再露出一条草缝；扩出来的部分压在路缘/人行道下面，由更高的 walk 盖住。
       // 合成路口群的成员节点不扩：几十个小板各自外扩会在大路口里连成一大块黑板。
-      const poly = expandPad(p.p, asCluster ? 0 : 2.0);
+      // 拓扑并集面不扩：它的边界就是腿矩形的外边，扩 2m 会把铺装铺到路肩上去。
+      const poly = expandPad(p.p, asCluster || unionFace ? 0 : 2.0);
       const extra = asCluster || fallbackPad ? [] : padMedianFills(info.outside, info.x, info.z);
       const guides = !asCluster && !fallbackPad ? padGuides(info.outside) : [];
       this.junctionPlates.push({ id: info.id, x: info.x, z: info.z, p: poly, y: p.y, w: p.w, clip: clipped, extra, guides });
@@ -4422,6 +5803,18 @@ export class RoadNetwork {
     for (const info of this.junctionInfo.values()) {
       if (!info.kind || !/^(cross|multi|skew|t)$/.test(info.kind)) continue;
       if (info.median) continue;
+      // ── 拓扑 effDeg 闸门：2 腿及以下不是路口 ──
+      // 2 腿节点是 way 端点对接 / 路段接缝，`kind` 会回落成 `cross` 骗过上面的正则，
+      // 于是每几十米就在一条连续主干路上铺一块 `lanes:0` 的整板 —— 没有车道线的
+      // 灰补丁把车道线整段切断（东进大道实测最明显）。桥头/洞口/分层是真实分界，仍要板。
+      const tn = topoNodeAt(info.x, info.z);
+      if (tn && tn.effDeg <= 2 && tn.kind !== 'bridgehead' && tn.kind !== 'grade' && tn.kind !== 'tunnelportal') {
+        continue;
+      }
+      // 环岛环上/环缘的节点不铺整板：pad 轮廓（还外扩 2m）会横切环道，
+      // 把整个环盖成一块没有车道线的黑板——r=22 那种多环串联实测最明显。
+      // 环道本身是连续 ribbon，不需要整板补缝。
+      if (this.roundabouts.some((rb) => Math.hypot(info.x - rb.x, info.z - rb.z) < rb.r + rb.w / 2 + 12)) continue;
       // 合成路口群（把相距几十米的节点并成一个负 id 的大路口）**不铺整板**：
       // 它的进口远在不同的节点上，按它自己的外缘闭合会把整块街区圈进铺装里。
       // 但群里最乱的地方恰恰是各个真实节点：所以逐个 member 节点铺小整板，
@@ -4462,6 +5855,12 @@ export class RoadNetwork {
     // 整板空间索引（60m 格）：clipAtPads 每 2m 采一点，不能线性扫全表。
     this.rebuildPadCells();
     console.info(`[roads] 路口整板 ${made} 处（其中凸包兜底 ${fallback} / 合成路口群的成员节点 ${clusterMade} / 自交或过小跳过 ${skipped}）`);
+    console.info(
+      `[roads] 拓扑并集面 ${unionMade} 处 / 尝试 ${unionTried} / 轮廓失败 ${unionNull}（其余退回凸包）`
+    );
+    if (this.topoPairsMerged) {
+      console.info(`[roads] 拓扑双幅合并 ${this.topoPairsMerged} 条假腿（按拓扑 pairs，几何去重漏掉的中距 8~20m 那一批）`);
+    }
   }
 
   /** 热启动时从缓存 cluster 的成员节点重建内部短 token 走廊。 */
@@ -5207,6 +6606,7 @@ export class RoadNetwork {
     markB: MeshBuilder,
     surfY: (px: number, pz: number) => number
   ) {
+    if (!MARKINGS_ENABLED) return;
     const u = this.computeApproachUse(info, o);
     if (!u) return;
     const band = Math.min(5.2, Math.max(3.0, o.width * 0.72));
@@ -5415,6 +6815,10 @@ export class RoadNetwork {
 
   /** 把一条 approach 折线裁到 pad 边界之外；返回若干“板外”连续段。 */
   private clipAtPads(pts: number[][], elev: number[]) {
+    // 拓扑绘制：ribbon 不裁，直接伸进路口中心与节点面重叠。
+    // 裁到面边是「分离式」画法的做法，需要面精确铺满被裁掉的那截；
+    // 只要面的边界和裁剪判据有一点不一致，就会露缝。重叠反而永远不断。
+    if (!CLIP_TO_FACE) return [{ p: pts, e: elev }] as { p: number[][]; e: number[] }[];
     const n = pts.length;
     if (n < 2) return [] as { p: number[][]; e: number[] }[];
     const runs: { p: number[][]; e: number[] }[] = [];
@@ -5758,7 +7162,11 @@ export class RoadNetwork {
    * 构建一块道路可视几何。rect 为空时构建整图（导出/兼容用）。
    * 分块构建让进图时只铺设玩家周围几公里，远处的道路等靠近了再生成。
    */
-  buildChunk(rect?: ChunkRect): THREE.Group | null {
+  buildChunk(rect?: ChunkRect, only?: 'brtu'): THREE.Group | null {
+    const brtu = only === 'brtu';
+    // v3 外观层接管：一个 chunk 一次 buildScene3 + 三角化。
+    // 整图导出（rect 为空）仍走 v1 —— 导出页要的是 bake 的 token 数据，不是渲染。
+    if (this.road3 && rect && !brtu) return this.road3.buildChunk(rect);
     const roadB = new MeshBuilder();
     const underB = new MeshBuilder();
     const markB = new MeshBuilder();
@@ -5766,10 +7174,11 @@ export class RoadNetwork {
     const islandB = new MeshBuilder();
     const slipB = new MeshBuilder();
     const contains = (x: number, z: number) => !rect || (x >= rect.minX - 30 && x <= rect.maxX + 30 && z >= rect.minZ - 30 && z <= rect.maxZ + 30);
-    emitRoundaboutGeometry(roadB, markB, this.roundabouts, contains, (rb, a, extra) => this.ringMouthAt(rb, a, extra));
+    if (!brtu) emitRoundaboutGeometry(roadB, markB, this.roundabouts, contains, (rb, a, extra) => this.ringMouthAt(rb, a, extra));
 
     for (const t of this.tokens) {
       if (t.ra) continue;
+      if (brtu && !t.b && !t.u) continue;
       if (rect && t.bb) {
         const bb = t.bb;
         if (bb[2] < rect.minX - 30 || bb[0] > rect.maxX + 30 || bb[3] < rect.minZ - 30 || bb[1] > rect.maxZ + 30) continue;
@@ -5835,6 +7244,9 @@ export class RoadNetwork {
         bridge: t.b,
         width: t.w,
       };
+      // 标线速度档（aMark 位 8）：设计速度 ≥60km/h 的道路虚线用 6m 实 9m 空，其余 2m 实 4m 空。
+      // link 等级不在 CLASS_SPEED 表里，剥掉后缀按主等级取；查不到按 40km/h 兜底。
+      const fastMark = (CLASS_SPEED[t.c.replace(/_link$/, '')] || 40) >= 60 ? 8 : 0;
       // 路口附近的车道线必须在路口边缘断开；OSM 采样点常常几十米一个，
       // 只在原顶点上标 0/1 会让两个路口外顶点的线整段穿过路口。
       let rp = t.p, re = t.elev;
@@ -5889,17 +7301,20 @@ export class RoadNetwork {
         const rp2 = rr.p, re2 = rr.e;
         if (rp2.length < 2) continue;
         const ringWRes = this.ringApproachWidths(t, rp2);
-        // 标线许可位（1=左 2=右 4=中心）：只在“这一侧没有别的车行道”时才画。
+        // 标线许可位（1=左 2=右 4=中心 8=高速度档）：只在“这一侧没有别的车行道”时才画。
         // 两条 ribbon 并排/重叠时由 markMaskAt 的 owner 规则保证只画一次。
         const marks = rp2.map(([x, z], i) =>
           this.junctionMarkAt(x, z, re2[i] + ROAD_LIFT)
             ? 0
-            : this.markMaskAt(rp2, i, t, (ringWRes && ringWRes[i]) || t.w)
+            : (this.markMaskAt(rp2, i, t, (ringWRes && ringWRes[i]) || t.w) | fastMark)
         );
         addRibbon(roadB, rp2, re2, attrs.width, lift, attrs, undefined, 1, marks, ringWRes ?? t.uw ?? t.pw);
         if (shW > 0 && !isPath) {
           const shAttrs = { lanes: 0, oneway: 1, kind: 5, bridge: t.b, width: shW };
-          for (const side of [-1, 1]) {
+          // 单向幅只铺外侧（右侧）硬路肩：内侧是中央分隔带，现实里只留 0.5~0.75m 左侧余宽，
+          // 两侧都铺会在中央分隔带边上多出 2.5m 无标线沥青（用户报“车道左边多出一部分道路”）。
+          // 与上面人行道 `t.o === 1 && t.w >= 11 ? [1] : [-1, 1]` 同一约定：+1 是行进方向右侧。
+          for (const side of t.o === 1 ? [1] : [-1, 1]) {
             // 逐段裁：只铺“这一侧 0.6m 内没有别的车行道”的区间。
             // 以前整条铺，跨到并行辅路/对向幅上就是一道插进去的灰条。
             for (const run of this.clipOffsetByOther(rp2, re2, t, side * (t.w / 2 + shW / 2))) {
@@ -5927,12 +7342,15 @@ export class RoadNetwork {
         if (!isPath && !t.uturn) {
           // 掉头弧的垫层也要跟着收窄，否则恒定 t.w+1 会在半圆中心糊出一个实心圆盘。
           // 有路肩时垫层要一并外扩 2×shW，否则路肩外缘是一块悬空的薄板（低角度看得到边缘）。
-          const underExtra = 2 * shW;
+          // 单向幅只有右侧有路肩：垫层右移 shW/2、只外扩 shW，左侧仍旧只多 0.5m，
+          // 否则中央分隔带一侧会露出 1.75m 深色垫层，看着还是一条“多出来的路”。
+          const oneSide = t.o === 1 && shW > 0;
+          const underExtra = oneSide ? shW : 2 * shW;
           const widthArr = ringWRes ?? t.uw ?? t.pw;
           const underW = widthArr
             ? widthArr.map((w) => w + 0.9 + underExtra)
             : undefined;
-          addRibbon(underB, rp2, re2, t.w + 1.0 + underExtra, UNDER_LIFT, {
+          addRibbon(underB, oneSide ? offsetPath(rp2, shW / 2) : rp2, re2, t.w + 1.0 + underExtra, UNDER_LIFT, {
             lanes: 0,
             oneway: 1,
             kind: 4,
@@ -5989,7 +7407,7 @@ export class RoadNetwork {
 
     // 路口整板：一块连通的铺装面，盖住各条进口 ribbon 在节点处的重叠、刀口与拼缝。
     // 必须在 ribbon 之后铺、且比它们高一截（+0.05），否则盖不住。
-    for (const pl of this.junctionPlates) {
+    for (const pl of PLATES_ENABLED ? this.junctionPlates : []) {
       if (!contains(pl.x, pl.z)) continue;
       // 双幅路中间的中央分隔带鼻端：补一块到路口中心的沥青，避免楔形草缝。
       for (const q of pl.extra ?? []) {
@@ -5997,6 +7415,7 @@ export class RoadNetwork {
       }
       addPolygon(roadB, pl.p, pl.y, { lanes: 0, oneway: 1, kind: 0, bridge: 0, width: pl.w });
       // 十字路口导向虚线（只在整板上，不跨斑马线/停止线）
+      if (!MARKINGS_ENABLED) continue;
       for (const g of pl.guides ?? []) {
         if (g.length < 2) continue;
         addRibbon(markB, g, new Array(g.length).fill(pl.y + 0.012), 0.14, 0.02, {
@@ -6010,7 +7429,7 @@ export class RoadNetwork {
     // 遍历 junctionInfo 而不是 data.junctions：合成路口群的负 id 节点只存在于
     // junctionInfo 里，走缓存时不会再执行 buildJunctionClusters 往 data.junctions 追加。
     // 用 RoadJunctionIndex 先按 chunk 裁剪，避免每个分块都扫 26k 个路口。
-    for (const j of this.junctions.candidates(rect)) {
+    for (const j of brtu ? [] : this.junctions.candidates(rect)) {
       if (j.id == null) continue;
       if (!contains(j.x, j.z)) continue;
       const info = j;
@@ -6075,8 +7494,51 @@ export class RoadNetwork {
       // 斜交/多岔的渠化交给完整的圆角铺面和斑马线；不再往路面上塞孤立的灰色三角块。
     }
 
+    // 环岛过街：环岛在 junctionInfo 里被整体跳过（没有平交进口，kind='roundabout' 也不画斑马线），
+    // 但拓扑里每个 entry 就是一条真实的人行过街断面。按 outBearing 在环道外缘再往外 1.2m
+    // 铺一组白条，不画停止线（环岛进口是让行）。没有拓扑 entries 时保持原样（一条都不画）。
+    for (const rb of brtu ? [] : this.roundabouts) {
+      if (!rb.entries || rb.entries.length < 2) continue;
+      if (!contains(rb.x, rb.z)) continue;
+      const ry = rb.y ?? this.geo.heightAt(rb.x, rb.z) + 0.52;
+      const surfY = (px: number, pz: number) => Math.max(this.surface.sample(px, pz, ry).y, ry + 0.06);
+      const ro = rb.r + rb.w / 2 + 1.2;
+      for (const en of rb.entries) {
+        const dx = Math.sin(en.outBearing);
+        const dz = -Math.cos(en.outBearing);
+        // entry 在环上的落点用 angle（环道参数角），不是 outBearing（出腿方向）。
+        // 用 outBearing 会把白条甩到进口道 20~40m 外，像路中间凭空一排斑马线。
+        const ex = rb.x + Math.sin(en.angle) * ro;
+        const ez = rb.z - Math.cos(en.angle) * ro;
+        const bandLen = Math.min(5.2, Math.max(3.0, en.w * 0.72));
+        const halfW = Math.min(en.w, rb.w + 3.2) / 2;
+        if (halfW < 1.6) continue;
+        emitCrosswalk(
+          markB,
+          {
+            ox: ex + dx * (bandLen / 2),
+            oz: ez + dz * (bandLen / 2),
+            dirx: dx,
+            dirz: dz,
+            nx: -dz,
+            nz: dx,
+            bandLen,
+            halfW,
+            shift: 0,
+            spans: [{ a: -halfW, b: halfW }],
+            stopA: 0,
+            stopB: 0,
+          },
+          halfW * 2,
+          surfY,
+          undefined,
+          true
+        );
+      }
+    }
+
     // 右转专用道与直行车道之间的渠化岛：抬起的实体三角岛，压在转角铺面之上。
-    for (const isl of this.slipIslands) {
+    for (const isl of brtu ? [] : this.slipIslands) {
       let cx = 0;
       let cz = 0;
       for (const q of isl.p) {
@@ -6096,13 +7558,13 @@ export class RoadNetwork {
       }
     }
     // 专用道外侧的人行道，把转角临街区一侧补齐
-    for (const sw of this.slipWalks) {
+    for (const sw of brtu ? [] : this.slipWalks) {
       const mid = sw.p[Math.floor(sw.p.length / 2)];
       if (!contains(mid[0], mid[1])) continue;
       addRibbon(walkB, sw.p, sw.e, 1.8, WALK_LIFT, { lanes: 0, oneway: 1, kind: 1, bridge: 0, width: 1.8 });
     }
     // 专用道地面的右转箭头（每个专用道一个）
-    for (const a of this.slipArrows) {
+    for (const a of brtu ? [] : this.slipArrows) {
       if (!contains(a.x, a.z)) continue;
       arrowGlyph(markB, a.x, a.z, a.dx, a.dz, 'r', () => a.y - 0.06);
     }
@@ -6203,6 +7665,8 @@ export class RoadNetwork {
     mat.uniforms.uTime.value = time;
   }
 }
+
+
 
 
 

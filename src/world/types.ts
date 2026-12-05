@@ -46,6 +46,8 @@ export interface BuildingDef {
   h: number;
   k: number;
   r: number;
+  /** OSM 公共建筑用途：1 学校 / 2 医院 / 3 政务文化 / 4 市场 / 5 停车楼。 */
+  u?: number;
 }
 
 export interface DistrictDef {
@@ -119,6 +121,11 @@ export interface Tokens {
   /** 暗埋段起止里程（沿 token 的累计长度，m）。 */
   portalA?: number;
   portalB?: number;
+  /**
+   * 非车行隧道：两端是否只是内部接缝（不建洞口、不挖坡道）。
+   * `[true, false]` = 起点接另一段隧道；`[false, true]` = 终点接另一段。
+   */
+  portalInternal?: [boolean, boolean];
   /** 暗埋段顶板标高。 */
   coverTop?: number;
   /** 隧道建筑限界净高。 */

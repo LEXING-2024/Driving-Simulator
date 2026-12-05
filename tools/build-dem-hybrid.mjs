@@ -48,7 +48,11 @@ const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace
 const OUT = path.join(ROOT, 'outputs', 'dem-hybrid');
 fs.mkdirSync(path.join(OUT, 'source'), { recursive: true });
 
-const SRC_DEM = path.join(ROOT, 'public', 'data', 'dem.bin');
+// 注意：public/data/dem.bin 在 2026-12-03 已被混合 DEM 覆盖，里面已经没有原始 SRTM 堤顶。
+// 重建时必须读 `archive/backups/dem-swap-20261203/dem-srtm-original.bin`，否则会把
+// 「已经被 FABDEM 削平的地面」当成 SRTM 脊再写一遍，堤顶永远补不回来。
+const SRTM_BACKUP = path.join(ROOT, 'archive', 'backups', 'dem-swap-20261203', 'dem-srtm-original.bin');
+const SRC_DEM = fs.existsSync(SRTM_BACKUP) ? SRTM_BACKUP : path.join(ROOT, 'public', 'data', 'dem.bin');
 const SRC_FAB = path.join(ROOT, '.tmp', 'dem-fabdem.bin');
 const sha = p => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const shaBefore = { dem: sha(SRC_DEM), fab: sha(SRC_FAB) };
@@ -176,6 +180,14 @@ const LEVEES = [
   { road: '25884', name: '景福围（西段）', anchor: null },
   { road: '23223', name: '景福围（西段）', anchor: null },
   { road: '25092', name: '石牌堤', anchor: null },
+  // ---- 鼎湖：西江沿江基围。OSM 里没有官方堤顶锚点，沿用「SRTM 法向脊 + 低通」的绝对高程 ----
+  // 2026-12-04 补：上一版只列了端州/高要 10 条，鼎湖这几段直接吃 FABDEM 地面，
+  // 永安/广利沿江路堤顶被压低 2~3m，沙浦堤坝路的堤身被宽台地吃掉。
+  { road: '12725', name: '沿江路（坑口基围）', anchor: null },
+  { road: '15482', name: '沿江路（广利基围）', anchor: null },
+  { road: '12887', name: '沿江路（永安基围）', anchor: null },
+  { road: '7734', name: '堤坝路（沙浦基围）', anchor: null },
+  { road: '14024', name: '黄布沙堤围巷', anchor: null },
   // 桥位北岸第二道堤：OSM 未建，按江滨堤切线合成 240m
   { synth: { x: 1700, z: -2167, dir: null, len: 240 }, name: '联安堤·桥位（合成）', anchor: { x: 1700, z: -2167, H: 16.19 } },
   // 高要水文站左右岸：西江自北向南，堤沿 z 向
@@ -486,7 +498,7 @@ const rd = `# 肇庆四区 高精度 DEM（融合成品）
 
 ## 一、这是什么
 
-一份**独立的新 DEM**，不改动项目原有的 \`public/data/dem.bin\`。
+一份**独立生成、再由 `apply-dem-hybrid.mjs` 写入**的四区融合 DEM。build 阶段只读源、不碰 \`public/data/dem.bin\`；apply 才把融合窗口盖进去。
 范围覆盖端州区、鼎湖区、高要区、四会市，沿用源数据原生 20m 网格，
 格式与现有 DEM 完全一致（int16 / 0.1m / 行优先 / 北→南），可直接替换。
 
@@ -532,7 +544,7 @@ ${checks.map(c => `| ${c.n} | ${c.H == null ? '—' : c.H.toFixed(2)} | ${c.got.
 
 处理前后对源文件做 SHA256 比对，**完全一致**，未被写入：
 
-- \`public/data/dem.bin\`　${shaBefore.dem.slice(0, 16)}…
+- \`archive/backups/dem-swap-20261203/dem-srtm-original.bin\`（SRTM 原始备份）　${shaBefore.dem.slice(0, 16)}…
 - \`.tmp/dem-fabdem.bin\`　${shaBefore.fab.slice(0, 16)}…
 
 副本已放在 \`source/\` 目录，可直接回滚。

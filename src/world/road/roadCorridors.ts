@@ -71,7 +71,13 @@ export function equalizeCorridorElevations(tokens: Tokens[], geo: Geo): void {
         const A = list[i], B = list[j];
         if ((A.layer ?? 0) !== (B.layer ?? 0)) continue;
         if (Math.abs(A.w - B.w) > 20) continue;
-        const gap = (A.w + B.w) / 2 + 12;
+        // 双向分离式道路的两幅（各 14.6m、中间 7m 绿化带，中心距 22~32m）也是
+        // “同一水平面”。旧写法只给 (wA+wB)/2+12 的横向窗，东进大道 22.5m 的两幅
+        // 能进来，但 10875/10876 的 31.6m 进不来，于是同一条路仍差 1~3m。
+        // 只对「同等级 + 同宽度 + 都是单行幅」放宽到 +22，避免把独立辅路/匝道拉进来。
+        const dual = A.o === 1 && B.o === 1 && A.c === B.c && Math.abs(A.w - B.w) <= 2.5;
+        const pad = dual ? 22 : 12;
+        const gap = (A.w + B.w) / 2 + pad;
         if (A.bb && B.bb) {
           if (A.bb[2] < B.bb[0] - gap || B.bb[2] < A.bb[0] - gap) continue;
           if (A.bb[3] < B.bb[1] - gap || B.bb[3] < A.bb[1] - gap) continue;
@@ -119,32 +125,39 @@ export function equalizeCorridorElevations(tokens: Tokens[], geo: Geo): void {
   let applied = 0;
   for (let pass = 0; pass < 3; pass++) {
     for (const [A, B] of pairs) {
+      const dual = A.o === 1 && B.o === 1 && A.c === B.c && Math.abs(A.w - B.w) <= 2.5;
+      const reach = (A.w + B.w) / 2 + (dual ? 22 : 12);
       const sA = stations(A);
       const dy: { i: number; v: number; s: number }[] = [];
       for (let i = 0; i < A.p.length; i++) {
         const q = nearest(B, A.p[i][0], A.p[i][1]);
-        if (q.d <= (A.w + B.w) / 2 + 12) dy.push({ i, v: (A.elev[i] ?? 0) - q.y, s: sA[i] });
+        if (q.d <= reach) dy.push({ i, v: (A.elev[i] ?? 0) - q.y, s: sA[i] });
       }
       if (dy.length < 3) continue;
       const med = dy.map((x) => x.v).sort((a, b) => a - b)[Math.floor(dy.length / 2)];
       if (Math.abs(med) < 0.03) continue;
       // 只均衡“同一水平面”的主辅路。相差几米以上的是高架/匝道/立交上下层，
       // 硬拉会把整条引道拽下来（东进大道 30m 高差段就是这种）。
-      if (Math.abs(med) > 2.5) continue;
+      // 对向单行幅放宽到 4m：大冲 7548/10118 实测 2.82m、8930/8932 桥面 2.62m。
+      const maxMed = dual ? 4.0 : 2.5;
+      if (Math.abs(med) > maxMed) continue;
       const span = Math.max(1, dy[dy.length - 1].s - dy[0].s);
       const shift = clamp(med, -span * 0.02, span * 0.02) * 0.5;
       const ramp = clamp(Math.abs(shift) / 0.02, 12, 60);
-      applyShift(A, dy[0].s, dy[dy.length - 1].s, shift, ramp);
+      // med = A - B。A 高时要把 A 往下、B 往上，符号不能写反：旧写法 A += shift、
+      // B -= shift 会把两幅越推越远（每遍把差距放大一倍），这正是同水平双幅
+      // 反复修不平的根因。
+      applyShift(A, dy[0].s, dy[dy.length - 1].s, -shift, ramp);
       // B 只动与 A 重叠的那一段
       const sB = stations(B);
       let loB = Infinity, hiB = -Infinity;
       for (let i = 0; i < B.p.length; i++) {
-        if (nearest(A, B.p[i][0], B.p[i][1]).d <= (A.w + B.w) / 2 + 12) {
+        if (nearest(A, B.p[i][0], B.p[i][1]).d <= reach) {
           loB = Math.min(loB, sB[i]);
           hiB = Math.max(hiB, sB[i]);
         }
       }
-      if (Number.isFinite(loB) && hiB > loB) applyShift(B, loB, hiB, -shift, ramp);
+      if (Number.isFinite(loB) && hiB > loB) applyShift(B, loB, hiB, shift, ramp);
       applied++;
     }
   }

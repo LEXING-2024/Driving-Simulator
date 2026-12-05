@@ -10,6 +10,15 @@ export interface Roundabout {
   w: number;
   lanes: number;
   mouths?: { bearing: number; width: number }[];
+  /** 拓扑实体 id（road-topology.json）；有值说明 mouths 来自精确 entries 而非几何猜测 */
+  topoId?: number;
+  /** 精确进出口：angle 为环上参数角，outBearing 为出环方向 */
+  entries?: {
+    angle: number;
+    outBearing: number;
+    w: number;
+    legs: { bearing: number; w: number; l: number; c: string }[];
+  }[];
 }
 
 /** 一条已算好的斑马线几何（不含 y；y 仍由各分块的 surfY 采）。 */

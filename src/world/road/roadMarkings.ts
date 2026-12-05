@@ -1,6 +1,12 @@
 import { MeshBuilder } from '../geom';
 import type { CrosswalkBand } from './roadTypes';
 
+/**
+ * 标线总开关。关掉只为单独观察路面几何（斑马线/停止线不再压在路口面上）。
+ * 与 `RoadNetwork` 里的 MARKINGS_ENABLED 是各自模块的独立开关，互不影响。
+ */
+const MARKINGS_ENABLED = false;
+
 /** 单个导向箭头：箭杆折线带 + 三角箭头，长度约 3.6m（城市道路规格）。 */
 export function arrowGlyph(
   markB: MeshBuilder,
@@ -70,8 +76,11 @@ export function emitCrosswalk(
   width: number,
   surfY: (px: number, pz: number) => number,
   /** 双向单幅路：停止线只压在进入路口那半幅上。 */
-  stopRange?: [number, number]
+  stopRange?: [number, number],
+  /** 环岛进口是让行，不画停止线。 */
+  skipStop = false
 ): void {
+  if (!MARKINGS_ENABLED) return;
   const W = 0.21; // 白条半宽 → 条宽 0.42m
   const pitch = 1.05; // 条宽 0.42 + 间隔 0.63，符合 GB 5768.3 5.8.2
   const lim0 = -width / 2 - 8;
@@ -103,6 +112,7 @@ export function emitCrosswalk(
     markB.quad(b, b + 1, b + 2, b + 3);
   }
   // 停止线：贴在斑马线外侧 1.2m（GB 5768.3 B.4.2.2 要求 1~3m）。
+  if (skipStop) return;
   const stopAt = g.bandLen + 1.2;
   const s0 = stopRange ? stopRange[0] : g.stopA;
   const s1 = stopRange ? stopRange[1] : g.stopB;

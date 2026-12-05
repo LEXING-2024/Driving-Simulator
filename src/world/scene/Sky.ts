@@ -11,6 +11,8 @@ export class Sky {
   private uniforms: Record<string, THREE.IUniform>;
   mode: TimeMode = 'day';
   sunDir = new THREE.Vector3();
+  /** 当前时段太阳的直射色（sRGB）。路面等自定义 shader 用同一份，避免一个场景两套日照色。 */
+  sunColor = new THREE.Color(0xfff3d6);
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -70,20 +72,48 @@ export class Sky {
         void main() {
           vec3 d = normalize(vDir);
           float h = clamp(d.y, -0.1, 1.0);
-          // 地平线暖带只占低空一小段，上方迅速过渡到深蓝/靛蓝，避免整片天空被夕阳染红。
-          float skyT = smoothstep(0.0, 0.24, h);
+          vec3 sd = normalize(uSunDir);
+          float sunDot = max(dot(d, sd), 0.0);
+
+          // 暖带宽度按时段区分：黄昏要铺开到约 27°（0.46），白天/夜晚收窄，避免整片天空被染红。
+          float warmTop = uMode > 1.5 ? 0.20 : (uMode > 0.5 ? 0.46 : 0.30);
+          float skyT = smoothstep(-0.01, warmTop, h);
           vec3 col = mix(uHorizon, uTop, skyT);
-          float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
-          // 太阳光晕
-          col += uSunColor * pow(sunDot, 20.0) * 0.18;
-          col += uSunColor * pow(sunDot, 600.0) * 4.5;
-          // 云层
-          if (d.y > 0.0) {
-            vec2 uv = d.xz / (d.y + 0.28);
-            float c = fbm(uv * 1.15 + vec2(uTime * 0.004, uTime * 0.0015));
-            c = smoothstep(0.52, 0.78, c) * smoothstep(0.0, 0.18, d.y);
-            vec3 cloudCol = mix(vec3(0.28, 0.27, 0.4), vec3(1.0, 0.7, 0.52), sunDot);
-            col = mix(col, cloudCol, c * 0.24);
+
+          // 米氏散射：地平线一圈被烘暖，朝太阳方位最强。这是"空气可见"的来源，也是远处楼群融进天的原因。
+          float dhL = length(d.xz);
+          vec2 sh = normalize(sd.xz + vec2(1e-4));
+          float azim = dhL > 1e-3 ? max(dot(d.xz / dhL, sh), 0.0) : 0.5;
+          float haze = pow(1.0 - clamp(h, 0.0, 1.0), 5.0);
+          float warm = haze * (0.28 + 0.72 * pow(azim, 2.0)) * (0.35 + 0.65 * clamp(sunDot * 2.2, 0.0, 1.0));
+          col = mix(col, uSunColor, warm * (uMode > 1.5 ? 0.10 : 0.45));
+
+          // 太阳：圆盘 + 内晕 + 大范围外晕，三级叠加才不是"一个亮点"，而是"一片光"。
+          col += uSunColor * pow(sunDot, 6.0) * 0.10;
+          col += uSunColor * pow(sunDot, 64.0) * 0.50;
+          col += uSunColor * pow(sunDot, 2400.0) * 3.0;
+          col += vec3(1.0, 0.95, 0.84) * pow(sunDot, 6000.0) * 10.0;
+
+          // 云层：厚积云。黄昏时迎光面染成金橙、背光面保留冷紫，这是电影感黄昏最关键的辨识特征。
+          if (d.y > -0.02) {
+            vec2 uv = d.xz / (d.y + 0.24);
+            float n1 = fbm(uv * 2.2 + vec2(uTime * 0.0035, uTime * 0.0012));
+            float n2 = noise(uv * 8.0 - vec2(uTime * 0.010, uTime * 0.004));
+            float c = smoothstep(0.47, 0.68, n1 * 0.74 + n2 * 0.26);
+            c *= smoothstep(-0.01, 0.08, d.y);
+
+            float lit = smoothstep(0.05, 0.80, sunDot);
+            vec3 cloudCol;
+            if (uMode > 1.5) {
+              cloudCol = mix(vec3(0.02, 0.025, 0.045), vec3(0.13, 0.14, 0.20), 0.40 + 0.60 * lit);
+            } else if (uMode > 0.5) {
+              cloudCol = mix(vec3(0.24, 0.18, 0.26),
+                             mix(vec3(1.00, 0.54, 0.30), vec3(1.00, 0.88, 0.70), lit),
+                             0.25 + 0.75 * lit);
+            } else {
+              cloudCol = mix(vec3(0.74, 0.80, 0.92), vec3(1.00, 1.00, 0.98), 0.55 + 0.45 * lit);
+            }
+            col = mix(col, cloudCol, c * (uMode > 1.5 ? 0.60 : 0.92));
           }
           // 夜晚星星
           if (uMode > 1.5) {
@@ -166,21 +196,26 @@ export class Sky {
       (this.scene.fog as THREE.Fog).far = 2400;
     } else {
       u.uMode.value = 1;
-      u.uTop.value.setHex(0x20335c);
-      u.uHorizon.value.setHex(0xff7a45);
-      u.uSunColor.value.setHex(0xffcf9a);
-      u.uSunDir.value.set(-0.58, 0.155, 0.36).normalize();
-      this.sun.color.setHex(0xffc08a);
-      this.sun.intensity = 2.6;
-      this.hemi.color.setHex(0xa9bde0);
-      this.hemi.groundColor.setHex(0x6a4a34);
-      this.hemi.intensity = 1.1;
+      // 天顶走紫蓝而不是纯蓝：夕阳的紫红是真实黄昏的高空颜色，也是"电影感"和"傍晚"的分界。
+      u.uTop.value.setHex(0x3a2a5c);
+      u.uHorizon.value.setHex(0xff8c4a);
+      u.uSunColor.value.setHex(0xffd3a2);
+      // 偏航 12°：正逆光时两侧楼面全在阴影里，看起来像白模；偏一点才形成侧逆光，楼有一侧被扫亮。
+      u.uSunDir.value.set(0.9748, 0.105, -0.2227).normalize();
+      this.sun.color.setHex(0xffb678);
+      this.sun.intensity = 3.6;
+      // 天光带紫，阴影面才不是死黑，而是"被天空反射的冷紫"
+      this.hemi.color.setHex(0xb08fc0);
+      this.hemi.groundColor.setHex(0x7a4a30);
+      this.hemi.intensity = 1.28;
       this.ambient.intensity = 0.32;
-      (this.scene.fog as THREE.Fog).color.setHex(0x6e5f73);
-      (this.scene.fog as THREE.Fog).near = 380;
-      (this.scene.fog as THREE.Fog).far = 3200;
+      // 雾取暖紫而不是灰：雾色必须贴着地平线色，远处楼群才会"融进天空"而不是糊一层灰
+      (this.scene.fog as THREE.Fog).color.setHex(0xa87a72);
+      (this.scene.fog as THREE.Fog).near = 220;
+      (this.scene.fog as THREE.Fog).far = 2800;
     }
     this.sunDir.copy(u.uSunDir.value as THREE.Vector3);
+    this.sunColor.copy(u.uSunColor.value as THREE.Color);
   }
 
   update(time: number, camera: THREE.Camera, focus: THREE.Vector3) {
